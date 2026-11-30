@@ -1,0 +1,28 @@
+{
+    "name": "acts/camp-tracking-v3",
+    "description": "ACTS v3 - open-source camp registration and tracking system",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.3"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Acts\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Acts\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

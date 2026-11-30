@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Sandbox variant of phpunit.xml: the bootstrap attribute is omitted because
+     on this virtual drive PHP's is_readable() returns false for existing files,
+     which trips PHPUnit's bootstrap check (TextUI/Application.php). Use via
+     run-tests-sandbox.php, which preloads vendor/autoload.php itself. -->
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         colors="true"
+         cacheDirectory=".phpunit.cache"
+         failOnRisky="true"
+         failOnWarning="true">
+    <testsuites>
+        <testsuite name="acts-domain">
+            <directory>tests</directory>
+        </testsuite>
+    </testsuites>
+    <source>
+        <include>
+            <directory>src</directory>
+        </include>
+    </source>
+</phpunit>
