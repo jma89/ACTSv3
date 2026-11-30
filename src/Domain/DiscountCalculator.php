@@ -20,12 +20,26 @@ final class DiscountCalculator
      */
     public function totalDiscountCents(int $baseCents, array $discounts): int
     {
-        throw new \BadMethodCallException('Not implemented (TDD red phase).');
+        if ($baseCents <= 0) {
+            return 0;
+        }
+
+        $total = 0;
+        foreach ($discounts as $discount) {
+            // Every discount is computed against the same undiscounted base, so the
+            // result is independent of the order codes were entered.
+            $total += match ($discount['type']) {
+                'percent' => intdiv($baseCents * $discount['value'], 100),
+                'amount' => $discount['value'],
+            };
+        }
+
+        return min($total, $baseCents);
     }
 
     /** max(0, base - total discount) */
     public function owedCents(int $baseCents, array $discounts): int
     {
-        throw new \BadMethodCallException('Not implemented (TDD red phase).');
+        return max(0, $baseCents - $this->totalDiscountCents($baseCents, $discounts));
     }
 }

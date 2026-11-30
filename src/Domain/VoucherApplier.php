@@ -21,7 +21,17 @@ final class VoucherApplier
         int $invoiceRemainingCents,
         ?int $maxPerRegistrationCents = null,
     ): int {
-        throw new \BadMethodCallException('Not implemented (TDD red phase).');
+        if ($voucherBalanceCents <= 0 || $invoiceRemainingCents <= 0) {
+            return 0;
+        }
+
+        $applied = min($voucherBalanceCents, $invoiceRemainingCents);
+
+        if ($maxPerRegistrationCents !== null) {
+            $applied = min($applied, $maxPerRegistrationCents);
+        }
+
+        return $applied;
     }
 
     /**
@@ -43,6 +53,22 @@ final class VoucherApplier
         int $targetOccurrenceId,
         string $nowIso,
     ): bool {
-        throw new \BadMethodCallException('Not implemented (TDD red phase).');
+        if ($status !== 'active') {
+            return false;
+        }
+
+        if ($expiresAtIso !== null && new \DateTimeImmutable($nowIso) > new \DateTimeImmutable($expiresAtIso)) {
+            return false;
+        }
+
+        if ($voucherEventId !== 0 && $voucherEventId !== $targetEventId) {
+            return false;
+        }
+
+        if (!$allOccurrences && !in_array($targetOccurrenceId, $listedOccurrenceIds, true)) {
+            return false;
+        }
+
+        return true;
     }
 }

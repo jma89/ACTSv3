@@ -17,7 +17,22 @@ final class StatusCalculator
      */
     public function calculate(int $paidCents, int $depositCents, int $owedCents): RegistrationStatus
     {
-        throw new \BadMethodCallException('Not implemented (TDD red phase).');
+        if ($owedCents <= 0) {
+            // Nothing is owed (e.g. fully discounted or zero-cost): paid up by definition.
+            return RegistrationStatus::FullyPaid;
+        }
+
+        if ($paidCents <= 0) {
+            return RegistrationStatus::Unpaid;
+        }
+
+        if ($paidCents >= $owedCents) {
+            return RegistrationStatus::FullyPaid;
+        }
+
+        return $this->isSlotQualified($paidCents, $depositCents)
+            ? RegistrationStatus::DepositPaid
+            : RegistrationStatus::Partial;
     }
 
     /**
@@ -26,6 +41,11 @@ final class StatusCalculator
      */
     public function isSlotQualified(int $paidCents, int $depositCents): bool
     {
-        throw new \BadMethodCallException('Not implemented (TDD red phase).');
+        if ($paidCents <= 0) {
+            return false;
+        }
+
+        // With no deposit configured, the first cent received locks a slot.
+        return $depositCents > 0 ? $paidCents >= $depositCents : true;
     }
 }

@@ -23,6 +23,32 @@ final class SlotAllocator
      */
     public function allocate(int $capacity, array $registrations): array
     {
-        throw new \BadMethodCallException('Not implemented (TDD red phase).');
+        if ($capacity <= 0) {
+            // Unlimited capacity: slot numbers are not used.
+            return [];
+        }
+
+        $qualified = array_values(array_filter(
+            $registrations,
+            static fn (Registration $r): bool =>
+                $r->status === RegistrationStatus::DepositPaid
+                || $r->status === RegistrationStatus::FullyPaid,
+        ));
+
+        usort($qualified, static function (Registration $a, Registration $b): int {
+            // Defensive: a qualified registration should always have depositPaidAt set;
+            // treat a missing timestamp as "last in line" rather than crashing.
+            $timeA = $a->depositPaidAt?->getTimestamp() ?? PHP_INT_MAX;
+            $timeB = $b->depositPaidAt?->getTimestamp() ?? PHP_INT_MAX;
+
+            return $timeA <=> $timeB ?: $a->id <=> $b->id;
+        });
+
+        $slots = [];
+        foreach (array_slice($qualified, 0, $capacity) as $index => $registration) {
+            $slots[$registration->id] = $index + 1;
+        }
+
+        return $slots;
     }
 }
