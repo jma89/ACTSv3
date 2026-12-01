@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Acts\Tests\Integration;
 
+use Acts\Application\DiscountService;
 use Acts\Application\RegistrationService;
 use Acts\Domain\DiscountCalculator;
 use Acts\Domain\SlotAllocator;
@@ -323,17 +324,8 @@ final class CampSeasonFlowTest extends TestCase
         $newOwed = $discCalc->owedCents(40_000, [['type' => 'percent', 'value' => 10]]);
         $this->assertSame(36_000, $newOwed, '10% of a 400.00 base -> owed 360.00');
 
-        self::$pdo->prepare(
-            'INSERT INTO registration_discounts (registration_id, discount_id, status, applied_amount)
-             VALUES (?, ?, "applied", ?)'
-        )->execute([$rSal, $d1, self::money(4_000)]);
-        self::$pdo->prepare('UPDATE registrations SET amount_owed = ? WHERE id = ?')
-            ->execute([self::money($newOwed), $rSal]);
-        self::$pdo->prepare('UPDATE discounts SET uses = uses + 1 WHERE id = ?')->execute([$d1]);
-        $this->postLedger([
-            ['discount', $rSal, null, null, 4_000, 'SIB10 applied'],
-            ['receivable', $rSal, null, null, -4_000, 'SIB10 applied'],
-        ]);
+        $disc = new DiscountService(self::$pdo);
+        $disc->apply($rSal, $d1); // sibling condition met -> immediate apply
         $this->assertSame(36_000, $this->owedOf($rSal), 'amount_owed reduced by the discount');
 
         // D2: TWO5 - $50 multi-week (event E1): needs another occurrence registration.
@@ -354,17 +346,7 @@ final class CampSeasonFlowTest extends TestCase
         $this->assertFalse($eval->otherOccurrenceRegistration($dave, $o3), 'multi-week FALSE for a single-occurrence profile');
 
         $newOwedA2 = $discCalc->owedCents(50_000, [['type' => 'amount', 'value' => 5_000]]);
-        self::$pdo->prepare(
-            'INSERT INTO registration_discounts (registration_id, discount_id, status, applied_amount)
-             VALUES (?, ?, "applied", ?)'
-        )->execute([$rA2, $d2, self::money(5_000)]);
-        self::$pdo->prepare('UPDATE registrations SET amount_owed = ? WHERE id = ?')
-            ->execute([self::money($newOwedA2), $rA2]);
-        self::$pdo->prepare('UPDATE discounts SET uses = uses + 1 WHERE id = ?')->execute([$d2]);
-        $this->postLedger([
-            ['discount', $rA2, null, null, 5_000, 'TWO5 applied'],
-            ['receivable', $rA2, null, null, -5_000, 'TWO5 applied'],
-        ]);
+        $disc->apply($rA2, $d2); // multi-week condition met -> immediate apply
         $this->assertSame(45_000, $this->owedOf($rA2), 'multi-week discount reduces owed to 450.00');
 
         // D3: ADMIN25 - 25% requiring manual registrar approval (event E1).
@@ -377,10 +359,7 @@ final class CampSeasonFlowTest extends TestCase
             ->execute([$d3]);
 
         $rB2 = $this->service()->register($bob, $o2);
-        self::$pdo->prepare(
-            'INSERT INTO registration_discounts (registration_id, discount_id, status)
-             VALUES (?, ?, "pending_approval")'
-        )->execute([$rB2, $d3]);
+        $disc->apply($rB2, $d3); // manual_approval -> pending row, no financial effect
         $this->assertSame(50_000, $this->owedOf($rB2), 'pending approval does NOT reduce owed yet');
 
         // Registrar account (Marge) approves.
@@ -389,18 +368,7 @@ final class CampSeasonFlowTest extends TestCase
         $acct = (int) self::$pdo->lastInsertId();
 
         $newOwedB2 = $discCalc->owedCents(50_000, [['type' => 'percent', 'value' => 25]]);
-        self::$pdo->prepare(
-            'UPDATE registration_discounts
-                SET status = "applied", approved_by_account_id = ?, approved_at = NOW(), applied_amount = ?
-              WHERE registration_id = ? AND discount_id = ?'
-        )->execute([$acct, self::money(12_500), $rB2, $d3]);
-        self::$pdo->prepare('UPDATE registrations SET amount_owed = ? WHERE id = ?')
-            ->execute([self::money($newOwedB2), $rB2]);
-        self::$pdo->prepare('UPDATE discounts SET uses = uses + 1 WHERE id = ?')->execute([$d3]);
-        $this->postLedger([
-            ['discount', $rB2, null, null, 12_500, 'ADMIN25 approved'],
-            ['receivable', $rB2, null, null, -12_500, 'ADMIN25 approved'],
-        ]);
+        $disc->approve($rB2, $d3, $acct);
         $this->assertSame(37_500, $this->owedOf($rB2), 'approval reduces owed to 375.00');
     }
 
