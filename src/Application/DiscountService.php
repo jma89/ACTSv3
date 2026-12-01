@@ -6,6 +6,8 @@ namespace Acts\Application;
 
 use Acts\Domain\DiscountCalculator;
 use Acts\Domain\StatusCalculator;
+use Acts\Persistence\DiscountRepository;
+use Acts\Persistence\OccurrenceRepository;
 use Acts\Persistence\SlotRepository;
 use PDO;
 
@@ -35,10 +37,14 @@ use PDO;
 final class DiscountService
 {
     private SlotRepository $slots;
+    private DiscountRepository $discounts;
+    private OccurrenceRepository $occurrences;
 
     public function __construct(private readonly PDO $db)
     {
         $this->slots = new SlotRepository($db);
+        $this->discounts = new DiscountRepository($db);
+        $this->occurrences = new OccurrenceRepository($db);
     }
 
     /** Apply a discount: immediate, or pending when manual_approval is required. */
@@ -48,7 +54,7 @@ final class DiscountService
             [$reg, $occ, $disc] = $this->loadLocked($registrationId, $discountId);
             $this->assertScopeAndLimits($disc, (int) $occ['event_id'], (int) $occ['id']);
 
-            $conditions = $this->conditionsOf($discountId);
+            $conditions = $this->discounts->conditions($discountId);
             $eval = new DiscountConditionEvaluator($this->db);
             foreach ($conditions as $c) {
                 if ($c['condition_type'] === 'manual_approval') {
@@ -69,7 +75,7 @@ final class DiscountService
 
             if ($this->hasCondition($conditions, 'manual_approval')) {
                 // Pending: no owed change, no uses, no ledger until a decision.
-                $this->insertRow($registrationId, $discountId, 'pending_approval', null, 0);
+                $this->discounts->createApplication($registrationId, $discountId, 'pending_approval', null, 0);
                 return;
             }
 
@@ -84,7 +90,7 @@ final class DiscountService
             [$reg, $occ, $disc] = $this->loadLocked($registrationId, $discountId);
             $this->assertScopeAndLimits($disc, (int) $occ['event_id'], (int) $occ['id']);
 
-            $row = $this->findRow($registrationId, $discountId);
+            $row = $this->discounts->findApplication($registrationId, $discountId);
             if ($row === null || $row['status'] !== 'pending_approval') {
                 throw new \RuntimeException('no pending approval for this registration/discount');
             }
@@ -99,17 +105,13 @@ final class DiscountService
         $this->runInTransaction(function () use ($registrationId, $discountId, $accountId): void {
             $this->loadLocked($registrationId, $discountId);
 
-            $row = $this->findRow($registrationId, $discountId);
+            $row = $this->discounts->findApplication($registrationId, $discountId);
             if ($row === null || $row['status'] !== 'pending_approval') {
                 throw new \RuntimeException('no pending approval for this registration/discount');
             }
 
             // approved_by/at double as the decision audit (who decided, when).
-            $this->db->prepare(
-                'UPDATE registration_discounts
-                    SET status = "rejected", approved_by_account_id = ?, approved_at = NOW()
-                  WHERE id = ?'
-            )->execute([$accountId, $row['id']]);
+            $this->discounts->markRejected((int) $row['id'], $accountId);
         });
     }
 
@@ -119,14 +121,14 @@ final class DiscountService
         $this->runInTransaction(function () use ($registrationId, $discountId): void {
             [, $occ] = $this->loadLocked($registrationId, $discountId);
 
-            $row = $this->findRow($registrationId, $discountId);
+            $row = $this->discounts->findApplication($registrationId, $discountId);
             if ($row === null || $row['status'] !== 'applied') {
                 throw new \RuntimeException('only an applied discount can be removed');
             }
 
             $reversedCents = SlotRepository::cents($row['applied_amount']);
-            $this->db->prepare('DELETE FROM registration_discounts WHERE id = ?')->execute([$row['id']]);
-            $this->db->prepare('UPDATE discounts SET uses = uses - 1 WHERE id = ?')->execute([$discountId]);
+            $this->discounts->deleteApplication((int) $row['id']);
+            $this->discounts->decrementUses($discountId);
 
             // Exact reversal of the apply posting (docs section 7).
             $st = $this->db->prepare("SELECT id FROM invoices WHERE registration_id = ? AND status <> 'void'");
@@ -158,19 +160,15 @@ final class DiscountService
             'amount' => SlotRepository::cents($disc['discount_value']),
         };
 
-        $row = $this->findRow($registrationId, $discountId);
+        $row = $this->discounts->findApplication($registrationId, $discountId);
         if ($row !== null) {
             // The pending row created by apply() for manual_approval.
-            $db->prepare(
-                'UPDATE registration_discounts
-                    SET status = "applied", approved_by_account_id = ?, approved_at = NOW(), applied_amount = ?
-                  WHERE id = ?'
-            )->execute([$accountId, SlotRepository::money($snapshotCents), $row['id']]);
+            $this->discounts->markApproved((int) $row['id'], $accountId, $snapshotCents);
         } else {
-            $this->insertRow($registrationId, $discountId, 'applied', $accountId, $snapshotCents);
+            $this->discounts->createApplication($registrationId, $discountId, 'applied', $accountId, $snapshotCents);
         }
 
-        $db->prepare('UPDATE discounts SET uses = uses + 1 WHERE id = ?')->execute([$discountId]);
+        $this->discounts->incrementUses($discountId);
 
         // Ledger: discount +D / receivable -D (docs section 7).
         $st = $db->prepare("SELECT id FROM invoices WHERE registration_id = ? AND status <> 'void'");
@@ -192,11 +190,9 @@ final class DiscountService
     {
         $db = $this->db;
 
-        $st = $db->prepare('SELECT price FROM occurrences WHERE id = ?');
-        $st->execute([$occurrenceId]);
-        $baseCents = SlotRepository::cents($st->fetchColumn());
+        $baseCents = $this->occurrences->priceCents($occurrenceId);
 
-        $newOwed = (new DiscountCalculator())->owedCents($baseCents, $this->appliedDiscountsOf($registrationId));
+        $newOwed = (new DiscountCalculator())->owedCents($baseCents, $this->discounts->appliedDiscounts($registrationId));
 
         $st = $db->prepare('SELECT * FROM registrations WHERE id = ? FOR UPDATE');
         $st->execute([$registrationId]);
@@ -221,7 +217,7 @@ final class DiscountService
         }
 
         // Status recompute (fully_paid depends on owed); history only on transition.
-        $deposit = $this->effectiveDepositCents((int) $reg['occurrence_id']);
+        $deposit = $this->occurrences->effectiveDepositCents((int) $reg['occurrence_id']);
         $status = (new StatusCalculator())->calculate(SlotRepository::cents($reg['amount_paid']), $deposit, $newOwed);
         if ($status->value !== $reg['status']) {
             $db->prepare('UPDATE registrations SET status = ? WHERE id = ?')
@@ -235,29 +231,7 @@ final class DiscountService
         $this->slots->rebalance((int) $reg['occurrence_id']); // joins this transaction
     }
 
-    /** Currently applied discounts of a registration, in domain form. */
-    private function appliedDiscountsOf(int $registrationId): array
-    {
-        $st = $this->db->prepare(
-            'SELECT d.discount_type, d.discount_value
-               FROM registration_discounts rd JOIN discounts d ON d.id = rd.discount_id
-              WHERE rd.registration_id = ? AND rd.status = "applied"'
-        );
-        $st->execute([$registrationId]);
-
-        return array_map(
-            static fn (array $row): array => [
-                'type' => $row['discount_type'],
-                // percent: value IS the percentage; amount: value is dollars.
-                'value' => $row['discount_type'] === 'percent'
-                    ? (int) round((float) $row['discount_value'])
-                    : SlotRepository::cents($row['discount_value']),
-            ],
-            $st->fetchAll(PDO::FETCH_ASSOC),
-        );
-    }
-
-    /** @return array{0: array, 1: array, 2: array} registration, occurrence, discount (rows locked) */
+    /** @return array{0: array, 1: array|null, 2: array} registration, occurrence, discount (registration + discount rows locked) */
     private function loadLocked(int $registrationId, int $discountId): array
     {
         $db = $this->db;
@@ -269,16 +243,8 @@ final class DiscountService
             throw new \RuntimeException("registration {$registrationId} not found");
         }
 
-        $st = $db->prepare('SELECT * FROM occurrences WHERE id = ?');
-        $st->execute([(int) $reg['occurrence_id']]);
-        $occ = $st->fetch();
-
-        $st = $db->prepare('SELECT * FROM discounts WHERE id = ? FOR UPDATE');
-        $st->execute([$discountId]);
-        $disc = $st->fetch();
-        if ($disc === false) {
-            throw new \RuntimeException("discount {$discountId} not found");
-        }
+        $occ  = $this->occurrences->fetchRow((int) $reg['occurrence_id']);
+        $disc = $this->discounts->lock($discountId);
 
         return [$reg, $occ, $disc];
     }
@@ -303,26 +269,16 @@ final class DiscountService
             throw new \RuntimeException('discount is not valid for this event');
         }
 
-        if ((int) $disc['all_occurrences'] !== 1) {
-            $st = $this->db->prepare('SELECT COUNT(*) FROM discount_occurrences WHERE discount_id = ? AND occurrence_id = ?');
-            $st->execute([(int) $disc['id'], $targetOccurrenceId]);
-            if ((int) $st->fetchColumn() === 0) {
-                throw new \RuntimeException('discount is not valid for this occurrence');
-            }
+        if ((int) $disc['all_occurrences'] !== 1
+            && !$this->discounts->isScopedToOccurrence((int) $disc['id'], $targetOccurrenceId)
+        ) {
+            throw new \RuntimeException('discount is not valid for this occurrence');
         }
 
         $maxUses = $disc['max_uses'] === null ? null : (int) $disc['max_uses'];
         if ($maxUses !== null && (int) $disc['uses'] >= $maxUses) {
             throw new \RuntimeException('discount has reached its maximum uses');
         }
-    }
-
-    /** @return list<array<string, mixed>> */
-    private function conditionsOf(int $discountId): array
-    {
-        $st = $this->db->prepare('SELECT condition_type, params FROM discount_conditions WHERE discount_id = ?');
-        $st->execute([$discountId]);
-        return $st->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @param list<array<string, mixed>> $conditions */
@@ -336,41 +292,11 @@ final class DiscountService
         return false;
     }
 
-    private function findRow(int $registrationId, int $discountId): ?array
-    {
-        $st = $this->db->prepare(
-            'SELECT * FROM registration_discounts WHERE registration_id = ? AND discount_id = ? ORDER BY id DESC LIMIT 1'
-        );
-        $st->execute([$registrationId, $discountId]);
-        $row = $st->fetch();
-        return $row === false ? null : $row;
-    }
-
     private function assertNoExistingRow(int $registrationId, int $discountId): void
     {
-        if ($this->findRow($registrationId, $discountId) !== null) {
+        if ($this->discounts->findApplication($registrationId, $discountId) !== null) {
             throw new \RuntimeException('a discount can only be applied once per registration');
         }
-    }
-
-    private function insertRow(int $registrationId, int $discountId, string $status, ?int $accountId, int $appliedCents): void
-    {
-        $this->db->prepare(
-            'INSERT INTO registration_discounts (registration_id, discount_id, status, approved_by_account_id, approved_at, applied_amount)
-             VALUES (?, ?, ?, ?, NOW(), ?)'
-        )->execute([$registrationId, $discountId, $status, $accountId, SlotRepository::money($appliedCents)]);
-    }
-
-    /** Effective deposit = COALESCE(occurrence.deposit_override, event.deposit_default). */
-    private function effectiveDepositCents(int $occurrenceId): int
-    {
-        $st = $this->db->prepare(
-            'SELECT COALESCE(o.deposit_override, e.deposit_default)
-               FROM occurrences o JOIN events e ON e.id = o.event_id
-              WHERE o.id = ?'
-        );
-        $st->execute([$occurrenceId]);
-        return SlotRepository::cents($st->fetchColumn());
     }
 
     /** @template T @param callable(): T $work @return T */

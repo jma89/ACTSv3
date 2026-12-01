@@ -6,6 +6,7 @@ namespace Acts\Application;
 
 use Acts\Domain\StatusCalculator;
 use Acts\Domain\VoucherApplier;
+use Acts\Persistence\OccurrenceRepository;
 use Acts\Persistence\SlotRepository;
 use PDO;
 
@@ -29,10 +30,12 @@ use PDO;
 final class RegistrationService
 {
     private SlotRepository $slots;
+    private OccurrenceRepository $occurrences;
 
     public function __construct(private readonly PDO $db)
     {
         $this->slots = new SlotRepository($db);
+        $this->occurrences = new OccurrenceRepository($db);
     }
 
     /**
@@ -45,13 +48,7 @@ final class RegistrationService
     public function register(int $profileId, int $occurrenceId): int
     {
         return $this->runInTransaction(function () use ($profileId, $occurrenceId): int {
-            $st = $this->db->prepare('SELECT price FROM occurrences WHERE id = ?');
-            $st->execute([$occurrenceId]);
-            $price = $st->fetchColumn();
-            if ($price === false) {
-                throw new \RuntimeException("occurrence {$occurrenceId} not found");
-            }
-            $baseCents = SlotRepository::cents($price);
+            $baseCents = $this->occurrences->priceCents($occurrenceId); // throws when missing
 
             $st = $this->db->prepare('SELECT id FROM registrations WHERE profile_id = ? AND occurrence_id = ?');
             $st->execute([$profileId, $occurrenceId]);
@@ -285,7 +282,7 @@ final class RegistrationService
             throw new \RuntimeException("over-refund on registration {$registrationId}");
         }
 
-        $deposit   = $this->effectiveDepositCents((int) $reg['occurrence_id']);
+        $deposit   = $this->occurrences->effectiveDepositCents((int) $reg['occurrence_id']);
         $calc      = new StatusCalculator();
         $newStatus = $calc->calculate($paid, $deposit, SlotRepository::cents($reg['amount_owed']));
 
@@ -327,18 +324,6 @@ final class RegistrationService
         }
 
         $this->slots->rebalance((int) $reg['occurrence_id']); // joins this transaction
-    }
-
-    /** Effective deposit = COALESCE(occurrence.deposit_override, event.deposit_default). */
-    private function effectiveDepositCents(int $occurrenceId): int
-    {
-        $st = $this->db->prepare(
-            'SELECT COALESCE(o.deposit_override, e.deposit_default)
-               FROM occurrences o JOIN events e ON e.id = o.event_id
-              WHERE o.id = ?'
-        );
-        $st->execute([$occurrenceId]);
-        return SlotRepository::cents($st->fetchColumn());
     }
 
     /** @template T @param callable(): T $work @return T */

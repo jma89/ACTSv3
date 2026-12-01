@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Acts\Tests\Integration;
 
 use Acts\Application\RegistrationService;
+use Acts\Application\VoucherService;
+use Acts\Persistence\EventRepository;
+use Acts\Persistence\OccurrenceRepository;
+use Acts\Persistence\ProfileRepository;
 use Acts\Persistence\SlotRepository;
 use Acts\Tests\Integration\Support\SchemaLoader;
 use PDO;
@@ -77,42 +81,23 @@ final class RegistrationServiceTest extends TestCase
 
     private function insertProfile(string $first, string $last): int
     {
-        self::$pdo->prepare('INSERT INTO profiles (first_name, last_name) VALUES (?, ?)')
-            ->execute([$first, $last]);
-        return (int) self::$pdo->lastInsertId();
+        return (new ProfileRepository(self::$pdo))->create($first, $last);
     }
 
     private function insertEvent(string $name, int $depositCents): int
     {
-        self::$pdo->prepare('INSERT INTO events (name, deposit_default) VALUES (?, ?)')
-            ->execute([$name, self::money($depositCents)]);
-        return (int) self::$pdo->lastInsertId();
+        return (new EventRepository(self::$pdo))->create($name, $depositCents);
     }
 
     private function insertOccurrence(int $eventId, string $name, int $priceCents, int $capacity): int
     {
-        self::$pdo->prepare(
-            'INSERT INTO occurrences (event_id, name, start_date, end_date, price, capacity)
-             VALUES (?, ?, "2027-06-01", "2027-06-07", ?, ?)'
-        )->execute([$eventId, $name, self::money($priceCents), $capacity]);
-        return (int) self::$pdo->lastInsertId();
+        return (new OccurrenceRepository(self::$pdo))->create($eventId, $name, $priceCents, $capacity, '2027-06-01', '2027-06-07');
     }
 
-    /** Voucher purchase fixture (a VoucherService owns this in a later milestone). */
+    /** Voucher purchase via the application service (liability booked there). */
     private function insertVoucher(string $code, int $balanceCents, ?int $capCents, int $eventId): int
     {
-        self::$pdo->prepare(
-            'INSERT INTO vouchers (code, face_value, balance, max_per_registration, event_id, all_occurrences, status)
-             VALUES (?, ?, ?, ?, ?, 1, "active")'
-        )->execute([$code, self::money($balanceCents), self::money($balanceCents), $capCents === null ? null : self::money($capCents), $eventId]);
-        $v = (int) self::$pdo->lastInsertId();
-
-        // Liability until redemption or expiration: cash in, liability booked.
-        $ins = self::$pdo->prepare('INSERT INTO ledger_entries (entry_type, voucher_id, amount, memo) VALUES (?, ?, ?, ?)');
-        $ins->execute(['cash', $v, self::money($balanceCents), 'voucher purchase']);
-        $ins->execute(['voucher_liability', $v, self::money(-$balanceCents), 'voucher purchase']);
-
-        return $v;
+        return (new VoucherService(self::$pdo))->purchase($code, $balanceCents, $capCents, $eventId);
     }
 
     private function registrationRow(int $registrationId): array

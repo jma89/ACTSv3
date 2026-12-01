@@ -6,6 +6,11 @@ namespace Acts\Tests\Integration;
 
 use Acts\Application\DiscountService;
 use Acts\Application\RegistrationService;
+use Acts\Persistence\AccountRepository;
+use Acts\Persistence\DiscountRepository;
+use Acts\Persistence\EventRepository;
+use Acts\Persistence\OccurrenceRepository;
+use Acts\Persistence\ProfileRepository;
 use Acts\Tests\Integration\Support\SchemaLoader;
 use PDO;
 use PHPUnit\Framework\TestCase;
@@ -77,25 +82,17 @@ final class DiscountServiceTest extends TestCase
 
     private function insertProfile(string $first, string $last): int
     {
-        self::$pdo->prepare('INSERT INTO profiles (first_name, last_name) VALUES (?, ?)')
-            ->execute([$first, $last]);
-        return (int) self::$pdo->lastInsertId();
+        return (new ProfileRepository(self::$pdo))->create($first, $last);
     }
 
     private function insertEvent(string $name, int $depositCents): int
     {
-        self::$pdo->prepare('INSERT INTO events (name, deposit_default) VALUES (?, ?)')
-            ->execute([$name, self::money($depositCents)]);
-        return (int) self::$pdo->lastInsertId();
+        return (new EventRepository(self::$pdo))->create($name, $depositCents);
     }
 
     private function insertOccurrence(int $eventId, string $name, int $priceCents, int $capacity): int
     {
-        self::$pdo->prepare(
-            'INSERT INTO occurrences (event_id, name, start_date, end_date, price, capacity)
-             VALUES (?, ?, "2027-06-01", "2027-06-07", ?, ?)'
-        )->execute([$eventId, $name, self::money($priceCents), $capacity]);
-        return (int) self::$pdo->lastInsertId();
+        return (new OccurrenceRepository(self::$pdo))->create($eventId, $name, $priceCents, $capacity, '2027-06-01', '2027-06-07');
     }
 
     /**
@@ -112,32 +109,23 @@ final class DiscountServiceTest extends TestCase
         ?string $startDate = null,
         ?string $endDate = null,
     ): int {
-        $valueSql = $type === 'percent' ? sprintf('%.2F', $value) : self::money($value);
-        self::$pdo->prepare(
-            'INSERT INTO discounts (code, name, discount_type, discount_value, event_id, all_occurrences,
-                                    max_uses, is_active, start_date, end_date)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        )->execute([$code, $code, $type, $valueSql, $eventId, $allOccurrences, $maxUses, $active ? 1 : 0, $startDate, $endDate]);
-        return (int) self::$pdo->lastInsertId();
+        return (new DiscountRepository(self::$pdo))
+            ->create($code, $code, $type, $value, $eventId, $allOccurrences === 1, $maxUses, $active, $startDate, $endDate);
     }
 
     private function addCondition(int $discountId, string $type, ?array $params = null): void
     {
-        self::$pdo->prepare('INSERT INTO discount_conditions (discount_id, condition_type, params) VALUES (?, ?, ?)')
-            ->execute([$discountId, $type, $params === null ? null : json_encode($params)]);
+        (new DiscountRepository(self::$pdo))->addCondition($discountId, $type, $params);
     }
 
     private function linkSlave(int $masterId, int $slaveId): void
     {
-        self::$pdo->prepare('INSERT INTO profile_links (master_profile_id, slave_profile_id) VALUES (?, ?)')
-            ->execute([$masterId, $slaveId]);
+        (new ProfileRepository(self::$pdo))->linkSlave($masterId, $slaveId);
     }
 
     private function makeAccount(int $profileId): int
     {
-        self::$pdo->prepare('INSERT INTO accounts (profile_id, username, password_hash) VALUES (?, ?, "test-hash")')
-            ->execute([$profileId, 'dst-' . $profileId]);
-        return (int) self::$pdo->lastInsertId();
+        return (new AccountRepository(self::$pdo))->create($profileId, 'dst-' . $profileId, 'test-hash');
     }
 
     /* -------------------------------------------------------- queries */
@@ -594,5 +582,47 @@ final class DiscountServiceTest extends TestCase
         $this->assertCount(1, $this->discountRows($r, $d));
         $this->assertSame(1, $this->usesOf($d), 'no double use');
         $this->assertSame(35_000, self::cents($this->registrationRow($r)['amount_owed']));
+    }
+
+    public function test11_SiblingConditionEventScope(): void
+    {
+        $this->requireDb();
+        $disc = $this->service();
+        $regSvc = $this->regService();
+
+        $e  = $this->insertEvent('DST ScopeEvt 2027', 10_000);
+        $o1 = $this->insertOccurrence($e, 'DST SE Week 1', 40_000, 5);
+        $o2 = $this->insertOccurrence($e, 'DST SE Week 2', 40_000, 5);
+
+        $master = $this->insertProfile('Dst', 'SEMaster');
+        $a      = $this->insertProfile('Dst', 'SESibA');
+        $b      = $this->insertProfile('Dst', 'SESibB');
+        $this->linkSlave($master, $a);
+        $this->linkSlave($master, $b);
+
+        $regSvc->register($a, $o1); // sibling A registered for week 1 only
+        $rb = $regSvc->register($b, $o2);
+
+        // Occurrence-scoped (default): the sibling's registration is on a
+        // DIFFERENT occurrence of the event -> condition fails.
+        $dOcc = $this->insertDiscount('DST-SE-OCC', 'percent', 10, $e);
+        $this->addCondition($dOcc, 'sibling_registration');
+        $thrown = false;
+        try {
+            $disc->apply($rb, $dOcc);
+        } catch (\RuntimeException) {
+            $thrown = true;
+        }
+        $this->assertTrue($thrown, 'occurrence-scoped sibling check fails across weeks');
+
+        // Event-scoped (params {"scope":"event"}, round-tripped as JSON through
+        // discount_conditions): any occurrence of the event counts.
+        $dEvt = $this->insertDiscount('DST-SE-EVT', 'percent', 10, $e);
+        $this->addCondition($dEvt, 'sibling_registration', ['scope' => 'event']);
+        $disc->apply($rb, $dEvt);
+
+        $this->assertSame(36_000, self::cents($this->registrationRow($rb)['amount_owed']));
+        $this->assertSame('applied', $this->discountRows($rb, $dEvt)[0]['status']);
+        $this->assertSame(1, $this->usesOf($dEvt));
     }
 }

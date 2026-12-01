@@ -6,9 +6,15 @@ namespace Acts\Tests\Integration;
 
 use Acts\Application\DiscountService;
 use Acts\Application\RegistrationService;
+use Acts\Application\VoucherService;
 use Acts\Domain\DiscountCalculator;
 use Acts\Domain\SlotAllocator;
 use Acts\Domain\VoucherApplier;
+use Acts\Persistence\AccountRepository;
+use Acts\Persistence\DiscountRepository;
+use Acts\Persistence\EventRepository;
+use Acts\Persistence\OccurrenceRepository;
+use Acts\Persistence\ProfileRepository;
 use Acts\Persistence\SlotRepository;
 use Acts\Tests\Integration\Support\SchemaLoader;
 use PDO;
@@ -26,9 +32,10 @@ use PHPUnit\Framework\TestCase;
  * between methods: every id is re-derived from the database by unique
  * names/codes, so the database itself is the source of truth.
  *
- * All money movement goes through RegistrationService (application layer);
- * the explicit SlotRepository::rebalance() calls after it are no-ops that
- * assert the nightly-job property (already-correct state stays correct).
+ * All money movement goes through application services (RegistrationService,
+ * VoucherService for voucher purchases); the explicit SlotRepository::rebalance()
+ * calls after them are no-ops that assert the nightly-job property
+ * (already-correct state stays correct).
  */
 final class CampSeasonFlowTest extends TestCase
 {
@@ -94,36 +101,17 @@ final class CampSeasonFlowTest extends TestCase
 
     private function insertProfile(string $first, string $last): int
     {
-        self::$pdo->prepare('INSERT INTO profiles (first_name, last_name) VALUES (?, ?)')
-            ->execute([$first, $last]);
-        return (int) self::$pdo->lastInsertId();
+        return (new ProfileRepository(self::$pdo))->create($first, $last);
     }
 
     private function insertEvent(string $name, int $depositCents): int
     {
-        self::$pdo->prepare('INSERT INTO events (name, deposit_default) VALUES (?, ?)')
-            ->execute([$name, self::money($depositCents)]);
-        return (int) self::$pdo->lastInsertId();
+        return (new EventRepository(self::$pdo))->create($name, $depositCents);
     }
 
     private function insertOccurrence(int $eventId, string $name, int $priceCents, int $capacity): int
     {
-        self::$pdo->prepare(
-            'INSERT INTO occurrences (event_id, name, start_date, end_date, price, capacity)
-             VALUES (?, ?, "2027-06-01", "2027-06-07", ?, ?)'
-        )->execute([$eventId, $name, self::money($priceCents), $capacity]);
-        return (int) self::$pdo->lastInsertId();
-    }
-
-    private function postLedger(array $entries): void
-    {
-        $insert = self::$pdo->prepare(
-            'INSERT INTO ledger_entries (entry_type, registration_id, invoice_id, voucher_id, amount, memo)
-             VALUES (?, ?, ?, ?, ?, ?)'
-        );
-        foreach ($entries as [$type, $regId, $invId, $vouId, $cents, $memo]) {
-            $insert->execute([$type, $regId, $invId, $vouId, self::money($cents), $memo]);
-        }
+        return (new OccurrenceRepository(self::$pdo))->create($eventId, $name, $priceCents, $capacity, '2027-06-01', '2027-06-07');
     }
 
     private function statusOf(int $registrationId): string
@@ -236,15 +224,7 @@ final class CampSeasonFlowTest extends TestCase
         $i1   = $this->invoiceId($rD);
 
         // Voucher purchased with CC: liability until redemption or expiration.
-        self::$pdo->prepare(
-            'INSERT INTO vouchers (code, face_value, balance, max_per_registration, event_id, all_occurrences, status)
-             VALUES ("GIFT500", 500.00, 500.00, 150.00, ?, 1, "active")'
-        )->execute([$e2]);
-        $v = (int) self::$pdo->lastInsertId();
-        $this->postLedger([
-            ['cash', null, null, $v, 50_000, 'voucher purchase'],
-            ['voucher_liability', null, null, $v, -50_000, 'voucher purchase'],
-        ]);
+        $v = (new VoucherService(self::$pdo))->purchase('GIFT500', 50_000, 15_000, $e2);
 
         $e1 = $this->id('events', 'name', 'Summer Camp 2027');
         $o1 = $this->id('occurrences', 'name', 'Week 1');
@@ -295,23 +275,18 @@ final class CampSeasonFlowTest extends TestCase
         $dave  = $this->id('profiles', 'first_name', 'Dave');
 
         // D1: SIB10 - 10% for siblings of a registered camper (event E2).
-        self::$pdo->prepare(
-            'INSERT INTO discounts (code, name, discount_type, discount_value, event_id, all_occurrences)
-             VALUES ("SIB10", "Sibling 10%", "percent", 10, ?, 1)'
-        )->execute([$e2]);
-        $d1 = (int) self::$pdo->lastInsertId();
-        self::$pdo->prepare('INSERT INTO discount_conditions (discount_id, condition_type) VALUES (?, "sibling_registration")')
-            ->execute([$d1]);
+        $discRepo = new DiscountRepository(self::$pdo);
+        $d1 = $discRepo->create('SIB10', 'Sibling 10%', 'percent', 10, $e2);
+        $discRepo->addCondition($d1, 'sibling_registration');
 
         $marge  = $this->insertProfile('Marge', 'Miller');
         $sue    = $this->insertProfile('Sue', 'Miller');
         $sal    = $this->insertProfile('Sal', 'Miller');
         $ursula = $this->insertProfile('Ursula', 'Unrelated');
 
-        self::$pdo->prepare('INSERT INTO profile_links (master_profile_id, slave_profile_id) VALUES (?, ?)')
-            ->execute([$marge, $sue]);
-        self::$pdo->prepare('INSERT INTO profile_links (master_profile_id, slave_profile_id) VALUES (?, ?)')
-            ->execute([$marge, $sal]);
+        $links = new ProfileRepository(self::$pdo);
+        $links->linkSlave($marge, $sue);
+        $links->linkSlave($marge, $sal);
 
         $this->service()->register($sue, $o3); // Sue registered for O3
 
@@ -329,13 +304,8 @@ final class CampSeasonFlowTest extends TestCase
         $this->assertSame(36_000, $this->owedOf($rSal), 'amount_owed reduced by the discount');
 
         // D2: TWO5 - $50 multi-week (event E1): needs another occurrence registration.
-        self::$pdo->prepare(
-            'INSERT INTO discounts (code, name, discount_type, discount_value, event_id, all_occurrences)
-             VALUES ("TWO5", "Multi-week $50", "amount", 50, ?, 1)'
-        )->execute([$e1]);
-        $d2 = (int) self::$pdo->lastInsertId();
-        self::$pdo->prepare('INSERT INTO discount_conditions (discount_id, condition_type) VALUES (?, "other_occurrence_registration")')
-            ->execute([$d2]);
+        $d2 = $discRepo->create('TWO5', 'Multi-week $50', 'amount', 5_000, $e1);
+        $discRepo->addCondition($d2, 'other_occurrence_registration');
 
         // Alice is already registered for O1; register her for O2.
         $rA2 = $this->service()->register($alice, $o2);
@@ -350,22 +320,15 @@ final class CampSeasonFlowTest extends TestCase
         $this->assertSame(45_000, $this->owedOf($rA2), 'multi-week discount reduces owed to 450.00');
 
         // D3: ADMIN25 - 25% requiring manual registrar approval (event E1).
-        self::$pdo->prepare(
-            'INSERT INTO discounts (code, name, discount_type, discount_value, event_id, all_occurrences)
-             VALUES ("ADMIN25", "Registrar 25%", "percent", 25, ?, 1)'
-        )->execute([$e1]);
-        $d3 = (int) self::$pdo->lastInsertId();
-        self::$pdo->prepare('INSERT INTO discount_conditions (discount_id, condition_type) VALUES (?, "manual_approval")')
-            ->execute([$d3]);
+        $d3 = $discRepo->create('ADMIN25', 'Registrar 25%', 'percent', 25, $e1);
+        $discRepo->addCondition($d3, 'manual_approval');
 
         $rB2 = $this->service()->register($bob, $o2);
         $disc->apply($rB2, $d3); // manual_approval -> pending row, no financial effect
         $this->assertSame(50_000, $this->owedOf($rB2), 'pending approval does NOT reduce owed yet');
 
         // Registrar account (Marge) approves.
-        self::$pdo->prepare('INSERT INTO accounts (profile_id, username, password_hash) VALUES (?, "marge", "test-hash")')
-            ->execute([$marge]);
-        $acct = (int) self::$pdo->lastInsertId();
+        $acct = (new AccountRepository(self::$pdo))->create($marge, 'marge', 'test-hash');
 
         $newOwedB2 = $discCalc->owedCents(50_000, [['type' => 'percent', 'value' => 25]]);
         $disc->approve($rB2, $d3, $acct);
