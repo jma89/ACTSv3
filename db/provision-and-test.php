@@ -446,7 +446,8 @@ try {
     );
     check(
         'voucher NOT applicable to another event',
-        $applier->isApplicableToOccurrence('active', null, $e1, true, [], $e1, $o1, date('c')) === false,
+        // Voucher GIFT500 is scoped to $e2; target occurrence $o1 belongs to $e1.
+        $applier->isApplicableToOccurrence('active', null, $e2, true, [], $e1, $o1, date('c')) === false,
     );
 
     $applied = $applier->computeAppliedAmount(50_000, 40_000, 15_000);
