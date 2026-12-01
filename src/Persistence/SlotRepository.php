@@ -1,0 +1,104 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Acts\Persistence;
+
+use Acts\Domain\Registration;
+use Acts\Domain\RegistrationStatus;
+use Acts\Domain\SlotAllocator;
+use PDO;
+
+/**
+ * Persistence for the slot invariant (docs/slot-waitlist-payments.md, section 2).
+ *
+ * rebalance() is the single write path for slot numbers: it computes the
+ * canonical assignment from the domain rule and updates only the rows that
+ * changed, inside a transaction with the occurrence row locked. The nightly
+ * drift-healing job calls the same method; when state is already correct it
+ * is a no-op.
+ */
+final class SlotRepository
+{
+    public function __construct(private readonly PDO $db)
+    {
+    }
+
+    /** All registrations of one occurrence, as domain value objects. */
+    public function fetchRegistrations(int $occurrenceId): array
+    {
+        $st = $this->db->prepare(
+            'SELECT id, profile_id, occurrence_id, status, amount_owed, amount_paid,
+                    deposit_paid_at, slot_number
+               FROM registrations
+              WHERE occurrence_id = ?'
+        );
+        $st->execute([$occurrenceId]);
+
+        return array_map(static fn (array $row): Registration => new Registration(
+            id: (int) $row['id'],
+            profileId: (int) $row['profile_id'],
+            occurrenceId: (int) $row['occurrence_id'],
+            status: RegistrationStatus::from($row['status']),
+            amountOwedCents: self::cents($row['amount_owed']),
+            amountPaidCents: self::cents($row['amount_paid']),
+            depositPaidAt: $row['deposit_paid_at'] === null ? null : new \DateTimeImmutable($row['deposit_paid_at']),
+            slotNumber: $row['slot_number'] === null ? null : (int) $row['slot_number'],
+        ), $st->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * Re-derive the slot assignment for the occurrence and persist changes.
+     *
+     * @return array<int, int> registration id => slot number (holders only)
+     */
+    public function rebalance(int $occurrenceId): array
+    {
+        $this->db->beginTransaction();
+        try {
+            $lock = $this->db->prepare('SELECT capacity FROM occurrences WHERE id = ? FOR UPDATE');
+            $lock->execute([$occurrenceId]);
+            $capacity = (int) $lock->fetchColumn();
+
+            $slots = (new SlotAllocator())->allocate($capacity, $this->fetchRegistrations($occurrenceId));
+
+            $update = $this->db->prepare('UPDATE registrations SET slot_number = ? WHERE id = ?');
+            foreach ($this->fetchRegistrations($occurrenceId) as $r) {
+                $wanted = $slots[$r->id] ?? null;
+                if ($wanted !== $r->slotNumber) {
+                    $update->execute([$wanted, $r->id]);
+                }
+            }
+
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            $this->db->rollBack();
+            throw $e;
+        }
+
+        return $slots;
+    }
+
+    /** Currently stored slot holders: registration id => slot number. */
+    public function slots(int $occurrenceId): array
+    {
+        $st = $this->db->prepare('SELECT id, slot_number FROM registrations WHERE occurrence_id = ?');
+        $st->execute([$occurrenceId]);
+
+        $slots = [];
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            if ($row['slot_number'] !== null) {
+                $slots[(int) $row['id']] = (int) $row['slot_number'];
+            }
+        }
+        ksort($slots);
+
+        return $slots;
+    }
+
+    /** DECIMAL string (or number) -> integer cents */
+    public static function cents(mixed $v): int
+    {
+        return (int) round(((float) $v) * 100);
+    }
+}
