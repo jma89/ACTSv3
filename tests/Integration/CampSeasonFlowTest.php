@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace Acts\Tests\Integration;
 
+use Acts\Application\RegistrationService;
 use Acts\Domain\DiscountCalculator;
 use Acts\Domain\SlotAllocator;
-use Acts\Domain\StatusCalculator;
 use Acts\Domain\VoucherApplier;
 use Acts\Persistence\SlotRepository;
+use Acts\Tests\Integration\Support\SchemaLoader;
 use PDO;
 use PHPUnit\Framework\TestCase;
 
@@ -23,6 +24,10 @@ use PHPUnit\Framework\TestCase;
  * Methods run in name order (test01..test05). No in-memory state is shared
  * between methods: every id is re-derived from the database by unique
  * names/codes, so the database itself is the source of truth.
+ *
+ * All money movement goes through RegistrationService (application layer);
+ * the explicit SlotRepository::rebalance() calls after it are no-ops that
+ * assert the nightly-job property (already-correct state stays correct).
  */
 final class CampSeasonFlowTest extends TestCase
 {
@@ -73,10 +78,16 @@ final class CampSeasonFlowTest extends TestCase
         return (int) $st->fetchColumn();
     }
 
-    private function registrationId(int $profileId, int $occurrenceId): int
+    private function service(): RegistrationService
     {
-        $st = self::$pdo->prepare('SELECT id FROM registrations WHERE profile_id = ? AND occurrence_id = ?');
-        $st->execute([$profileId, $occurrenceId]);
+        return new RegistrationService(self::$pdo);
+    }
+
+    /** The registration's single non-void invoice id (issued at registration). */
+    private function invoiceId(int $registrationId): int
+    {
+        $st = self::$pdo->prepare("SELECT id FROM invoices WHERE registration_id = ? AND status <> 'void'");
+        $st->execute([$registrationId]);
         return (int) $st->fetchColumn();
     }
 
@@ -101,104 +112,6 @@ final class CampSeasonFlowTest extends TestCase
              VALUES (?, ?, "2027-06-01", "2027-06-07", ?, ?)'
         )->execute([$eventId, $name, self::money($priceCents), $capacity]);
         return (int) self::$pdo->lastInsertId();
-    }
-
-    private function insertRegistration(int $profileId, int $occurrenceId, int $owedCents): int
-    {
-        self::$pdo->prepare(
-            'INSERT INTO registrations (profile_id, occurrence_id, status, amount_owed, amount_paid)
-             VALUES (?, ?, "unpaid", ?, 0)'
-        )->execute([$profileId, $occurrenceId, self::money($owedCents)]);
-        return (int) self::$pdo->lastInsertId();
-    }
-
-    private function insertInvoice(int $registrationId, int $dueCents): int
-    {
-        self::$pdo->prepare('INSERT INTO invoices (registration_id, amount_due, amount_paid) VALUES (?, ?, 0)')
-            ->execute([$registrationId, self::money($dueCents)]);
-        return (int) self::$pdo->lastInsertId();
-    }
-
-    private function effectiveDepositCents(int $occurrenceId): int
-    {
-        $st = self::$pdo->prepare(
-            'SELECT COALESCE(o.deposit_override, e.deposit_default)
-               FROM occurrences o JOIN events e ON e.id = o.event_id
-              WHERE o.id = ?'
-        );
-        $st->execute([$occurrenceId]);
-        return self::cents($st->fetchColumn());
-    }
-
-    /**
-     * Record a payment (+cents) or refund (-cents): payments row (signed,
-     * metadata only), invoice update, status recompute preserving the FIFO
-     * deposit timestamp, status history, ledger entries. One transaction.
-     */
-    private function recordMoney(
-        int $registrationId,
-        int $deltaCents,
-        string $method,
-        ?int $invoiceId,
-        string $gatewayTxId,
-        array $ledgerEntries, // list of [type, regId, invId, vouId, cents, memo]
-        ?string $atIso = null,
-    ): void {
-        $pdo = self::$pdo;
-        $now = ($atIso !== null ? new \DateTimeImmutable($atIso) : new \DateTimeImmutable())
-            ->format('Y-m-d H:i:s');
-
-        $pdo->beginTransaction();
-        try {
-            $st = $pdo->prepare('SELECT * FROM registrations WHERE id = ? FOR UPDATE');
-            $st->execute([$registrationId]);
-            $reg = $st->fetch();
-
-            $paid = self::cents($reg['amount_paid']) + $deltaCents;
-            if ($paid < 0) {
-                throw new \RuntimeException("over-refund on registration {$registrationId}");
-            }
-
-            $deposit   = $this->effectiveDepositCents((int) $reg['occurrence_id']);
-            $calc      = new StatusCalculator();
-            $newStatus = $calc->calculate($paid, $deposit, self::cents($reg['amount_owed']));
-
-            $depositPaidAt = $reg['deposit_paid_at'];
-            if ($calc->isSlotQualified($paid, $deposit)) {
-                $depositPaidAt ??= $now; // keep the FIRST qualification time (FIFO key)
-            } else {
-                $depositPaidAt = null;   // lost qualification (refund below deposit)
-            }
-
-            $pdo->prepare('UPDATE registrations SET amount_paid = ?, status = ?, deposit_paid_at = ? WHERE id = ?')
-                ->execute([self::money($paid), $newStatus->value, $depositPaidAt, $registrationId]);
-
-            $pdo->prepare(
-                'INSERT INTO registration_status_history (registration_id, from_status, to_status, reason)
-                 VALUES (?, ?, ?, ?)'
-            )->execute([$registrationId, $reg['status'], $newStatus->value, $deltaCents > 0 ? 'payment' : 'refund']);
-
-            if ($invoiceId !== null) {
-                $pdo->prepare(
-                    'UPDATE invoices
-                        SET amount_paid = amount_paid + ?,
-                            status      = IF(amount_paid + ? >= amount_due, "paid", "open")
-                      WHERE id = ?'
-                )->execute([self::money($deltaCents), self::money($deltaCents), $invoiceId]);
-            }
-
-            $pdo->prepare(
-                'INSERT INTO payments (profile_id, invoice_id, amount, method, gateway_name, gateway_tx_id)
-                 VALUES (?, ?, ?, ?, "test_gateway", ?)'
-            )->execute([(int) $reg['profile_id'], $invoiceId, self::money($deltaCents), $method, $gatewayTxId]);
-
-            $this->postLedger($ledgerEntries);
-
-            $pdo->commit();
-        } catch (\Throwable $e) {
-            $pdo->rollBack();
-            throw $e;
-        }
     }
 
     private function postLedger(array $entries): void
@@ -237,11 +150,7 @@ final class CampSeasonFlowTest extends TestCase
         $pdo->exec('CREATE DATABASE `acts_v3` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci');
         $pdo->exec('USE `acts_v3`');
 
-        $sql = file_get_contents(__DIR__ . '/../../db/schema.sql');
-        $cleaned = preg_replace('/--.*$/m', '', $sql); // no string literal in the DDL contains "--"
-        foreach (array_filter(array_map('trim', explode(';', $cleaned))) as $statement) {
-            $pdo->exec($statement);
-        }
+        SchemaLoader::provision($pdo, __DIR__ . '/../../db/schema.sql');
 
         $expectedTables = [
             'profiles', 'involvements', 'profile_involvements', 'profile_links',
@@ -274,42 +183,32 @@ final class CampSeasonFlowTest extends TestCase
         $bob   = $this->insertProfile('Bob', 'Brown');
         $carol = $this->insertProfile('Carol', 'Clark');
 
-        $rA = $this->insertRegistration($alice, $o1, 50_000);
-        $rB = $this->insertRegistration($bob, $o1, 50_000);
-        $rC = $this->insertRegistration($carol, $o1, 50_000);
+        $svc = $this->service();
+
+        $rA = $svc->register($alice, $o1);
+        $rB = $svc->register($bob, $o1);
+        $rC = $svc->register($carol, $o1);
 
         $t   = new \DateTimeImmutable('2026-12-01T10:00:00');
-        $at1 = $t->format('Y-m-d H:i:s');
-        $at2 = (clone $t)->add(new \DateInterval('PT1S'))->format('Y-m-d H:i:s');
-        $at3 = (clone $t)->add(new \DateInterval('PT2S'))->format('Y-m-d H:i:s');
+        $at1 = $t;
+        $at2 = $t->add(new \DateInterval('PT1S'));
+        $at3 = $t->add(new \DateInterval('PT2S'));
 
-        $this->recordMoney($rA, 10_000, 'cc', null, 'TX-1', [
-            ['cash', $rA, null, null, 10_000, 'deposit'],
-            ['receivable', $rA, null, null, -10_000, 'deposit'],
-        ], $at1);
-        $repo->rebalance($o1);
+        $svc->pay($rA, 10_000, 'cc', 'TX-1', null, $at1);
+        $repo->rebalance($o1); // no-op: the service already rebalanced in its own transaction
         $this->assertSame([$rA => 1], $repo->slots($o1), 'first deposit locks slot 1');
         $this->assertSame('deposit_paid', $this->statusOf($rA));
 
-        $this->recordMoney($rB, 10_000, 'cc', null, 'TX-2', [
-            ['cash', $rB, null, null, 10_000, 'deposit'],
-            ['receivable', $rB, null, null, -10_000, 'deposit'],
-        ], $at2);
+        $svc->pay($rB, 10_000, 'cc', 'TX-2', null, $at2);
         $repo->rebalance($o1);
         $this->assertSame([$rA => 1, $rB => 2], $repo->slots($o1), 'second deposit locks slot 2');
 
-        $this->recordMoney($rC, 10_000, 'cc', null, 'TX-3', [
-            ['cash', $rC, null, null, 10_000, 'deposit'],
-            ['receivable', $rC, null, null, -10_000, 'deposit'],
-        ], $at3);
+        $svc->pay($rC, 10_000, 'cc', 'TX-3', null, $at3);
         $repo->rebalance($o1);
         $this->assertSame([$rA => 1, $rB => 2], $repo->slots($o1), 'third deposit waitlists (capacity full)');
 
         // A refund is the exact accounting reversal of the payment.
-        $this->recordMoney($rA, -10_000, 'cc', null, 'TX-4-refund', [
-            ['receivable', $rA, null, null, 10_000, 'deposit refunded'],
-            ['cash', $rA, null, null, -10_000, 'deposit refunded'],
-        ], $at3);
+        $svc->refund($rA, 10_000, 'cc', 'TX-4-refund', null, $at3);
         $repo->rebalance($o1);
         $this->assertSame(
             [$rB => 1, $rC => 2],
@@ -332,8 +231,8 @@ final class CampSeasonFlowTest extends TestCase
         $o3 = $this->insertOccurrence($e2, 'Retreat Week', 40_000, 5);
 
         $dave = $this->insertProfile('Dave', 'Diaz');
-        $rD   = $this->insertRegistration($dave, $o3, 40_000);
-        $i1   = $this->insertInvoice($rD, 40_000);
+        $rD   = $this->service()->register($dave, $o3);
+        $i1   = $this->invoiceId($rD);
 
         // Voucher purchased with CC: liability until redemption or expiration.
         self::$pdo->prepare(
@@ -361,17 +260,7 @@ final class CampSeasonFlowTest extends TestCase
         $applied = $applier->computeAppliedAmount(50_000, 40_000, 15_000);
         $this->assertSame(15_000, $applied, 'per-registration cap binds (min of balance, remaining, cap)');
 
-        self::$pdo->beginTransaction();
-        self::$pdo->prepare('UPDATE vouchers SET balance = balance - ? WHERE id = ?')
-            ->execute([self::money($applied), $v]);
-        self::$pdo->prepare('INSERT INTO voucher_invoices (voucher_id, invoice_id, amount_applied) VALUES (?, ?, ?)')
-            ->execute([$v, $i1, self::money($applied)]);
-        self::$pdo->commit();
-
-        $this->recordMoney($rD, $applied, 'voucher', $i1, 'VCH-1', [
-            ['voucher_liability', $rD, $i1, $v, $applied, 'voucher redemption'],
-            ['receivable', $rD, $i1, null, -$applied, 'voucher redemption'],
-        ]);
+        $this->service()->redeemVoucher($rD, $v, 'VCH-1');
         $repo->rebalance($o3);
         $this->assertSame([$rD => 1], $repo->slots($o3), 'voucher credit counts toward the deposit');
         $this->assertSame('deposit_paid', $this->statusOf($rD));
@@ -381,10 +270,7 @@ final class CampSeasonFlowTest extends TestCase
         $this->assertSame(35_000, self::cents($st->fetchColumn()), 'voucher balance reduced to 350.00');
 
         // Remainder by CC: the uncovered amount stays payable by the registrant.
-        $this->recordMoney($rD, 25_000, 'cc', $i1, 'TX-5', [
-            ['cash', $rD, $i1, null, 25_000, 'balance'],
-            ['receivable', $rD, $i1, null, -25_000, 'balance'],
-        ]);
+        $this->service()->pay($rD, 25_000, 'cc', 'TX-5');
         $this->assertSame('fully_paid', $this->statusOf($rD), 'registration fully_paid after remainder');
 
         $inv = self::$pdo->query("SELECT status, amount_paid FROM invoices WHERE id = $i1")
@@ -426,13 +312,13 @@ final class CampSeasonFlowTest extends TestCase
         self::$pdo->prepare('INSERT INTO profile_links (master_profile_id, slave_profile_id) VALUES (?, ?)')
             ->execute([$marge, $sal]);
 
-        $this->insertRegistration($sue, $o3, 40_000); // Sue registered for O3
+        $this->service()->register($sue, $o3); // Sue registered for O3
 
         $eval = new \Acts\Application\DiscountConditionEvaluator(self::$pdo);
         $this->assertTrue($eval->siblingRegistration($sal, $o3), 'sibling condition TRUE for sibling of a registered camper');
         $this->assertFalse($eval->siblingRegistration($ursula, $o3), 'sibling condition FALSE for unlinked profile');
 
-        $rSal = $this->insertRegistration($sal, $o3, 40_000);
+        $rSal = $this->service()->register($sal, $o3);
         $discCalc = new DiscountCalculator();
         $newOwed = $discCalc->owedCents(40_000, [['type' => 'percent', 'value' => 10]]);
         $this->assertSame(36_000, $newOwed, '10% of a 400.00 base -> owed 360.00');
@@ -460,7 +346,7 @@ final class CampSeasonFlowTest extends TestCase
             ->execute([$d2]);
 
         // Alice is already registered for O1; register her for O2.
-        $rA2 = $this->insertRegistration($alice, $o2, 50_000);
+        $rA2 = $this->service()->register($alice, $o2);
         $this->assertTrue(
             $eval->otherOccurrenceRegistration($alice, $o2),
             'multi-week TRUE when another occurrence of the same event is registered',
@@ -490,7 +376,7 @@ final class CampSeasonFlowTest extends TestCase
         self::$pdo->prepare('INSERT INTO discount_conditions (discount_id, condition_type) VALUES (?, "manual_approval")')
             ->execute([$d3]);
 
-        $rB2 = $this->insertRegistration($bob, $o2, 50_000);
+        $rB2 = $this->service()->register($bob, $o2);
         self::$pdo->prepare(
             'INSERT INTO registration_discounts (registration_id, discount_id, status)
              VALUES (?, ?, "pending_approval")'

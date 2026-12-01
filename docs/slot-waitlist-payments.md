@@ -98,6 +98,9 @@ Rules:
   card data and should not be re-implemented.)
 - Persist metadata only: `gateway_name`, `gateway_tx_id`, `card_last4` (as
   returned), amount. No PAN/CVV in DB, sessions, or logs.
+- Amounts are **signed**: payments positive, refunds negative (same table);
+  a refund's ledger posting is the exact reversal of its payment
+  (`receivable +X`, `cash −X`).
 - Success handling is idempotent via `UNIQUE(gateway_name, gateway_tx_id)` on
   `payments`: return URL and webhook may both arrive; the second is a no-op.
 - On success, one transaction: insert payment → update invoice/registration →
@@ -171,7 +174,7 @@ immediate apply. `discounts.uses` increments on apply, decrements on removal.
 | Voucher redemption A against invoice | `voucher_liability +A`, `receivable −A` |
 | Voucher expiration B | `voucher_liability +B`, `revenue −B` |
 | Discount D applied to registration | `discount +D`, `receivable −D` (reversed on removal) |
-| Refund X | `refund +X`, `cash −X` (+ receivable re-opened if owed rises) |
+| Refund X | `receivable +X`, `cash −X` (exact reversal of the payment) |
 
 **Invariants enforced by tests:** `SUM(ledger_entries.amount) = 0` overall and
 per period; net `voucher_liability` balance equals Σ active voucher balances;

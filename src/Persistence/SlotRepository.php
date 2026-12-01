@@ -50,11 +50,19 @@ final class SlotRepository
     /**
      * Re-derive the slot assignment for the occurrence and persist changes.
      *
+     * Runs in its own transaction when called standalone (nightly drift
+     * healing, tests); joins an already-active transaction when embedded in a
+     * service money-movement transaction (docs section 1: rebalance happens
+     * inside the payment/refund transaction).
+     *
      * @return array<int, int> registration id => slot number (holders only)
      */
     public function rebalance(int $occurrenceId): array
     {
-        $this->db->beginTransaction();
+        $outer = $this->db->inTransaction();
+        if (!$outer) {
+            $this->db->beginTransaction();
+        }
         try {
             $lock = $this->db->prepare('SELECT capacity FROM occurrences WHERE id = ? FOR UPDATE');
             $lock->execute([$occurrenceId]);
@@ -70,9 +78,13 @@ final class SlotRepository
                 }
             }
 
-            $this->db->commit();
+            if (!$outer) {
+                $this->db->commit();
+            }
         } catch (\Throwable $e) {
-            $this->db->rollBack();
+            if (!$outer) {
+                $this->db->rollBack();
+            }
             throw $e;
         }
 
@@ -100,5 +112,11 @@ final class SlotRepository
     public static function cents(mixed $v): int
     {
         return (int) round(((float) $v) * 100);
+    }
+
+    /** Integer cents -> DECIMAL(10,2) string for the DB boundary. */
+    public static function money(int $cents): string
+    {
+        return sprintf('%.2F', $cents / 100);
     }
 }

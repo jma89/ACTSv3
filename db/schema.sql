@@ -238,6 +238,7 @@ CREATE TABLE donations (
 
 -- Payments are METADATA ONLY. Never store PAN/CVV/track data - not in this
 -- table, not in sessions, not in logs. last4 only as returned by gateway.
+-- Amounts are SIGNED: payments positive, refunds negative (same table).
 CREATE TABLE payments (
   id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   profile_id    INT UNSIGNED NOT NULL,
@@ -357,7 +358,9 @@ CREATE TABLE registration_discounts (
 -- positive = debit, negative = credit. See docs for the event table.
 CREATE TABLE ledger_entries (
   id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  entry_type ENUM('cash','receivable','voucher_liability','revenue','discount','refund') NOT NULL,
+  -- No 'refund' type: a refund posts the exact reversal of its payment
+  -- (receivable +X, cash -X); context lives in memo.
+  entry_type ENUM('cash','receivable','voucher_liability','revenue','discount') NOT NULL,
   registration_id INT UNSIGNED NULL,
   invoice_id      INT UNSIGNED NULL,
   voucher_id      INT UNSIGNED NULL,
