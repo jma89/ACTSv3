@@ -44,7 +44,7 @@ final class RegistrationService
      */
     public function register(int $profileId, int $occurrenceId): int
     {
-        return $this->runInTransaction(function (): int {
+        return $this->runInTransaction(function () use ($profileId, $occurrenceId): int {
             $st = $this->db->prepare('SELECT price FROM occurrences WHERE id = ?');
             $st->execute([$occurrenceId]);
             $price = $st->fetchColumn();
