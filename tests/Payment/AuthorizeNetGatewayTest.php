@@ -1,0 +1,329 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Acts\Tests\Payment;
+
+use Acts\Payment\AuthorizeNetGateway;
+use Acts\Payment\FlowType;
+use Acts\Payment\PaymentIntent;
+use Acts\Payment\ServerRequest;
+use Acts\Tests\Payment\Support\FakeAuthorizeNetApi;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Unit tests for AuthorizeNetGateway (Accept Hosted, Redirect flow) - all
+ * offline via the injected transport seam and recorded fixtures.
+ *
+ * Recorded fixture provenance:
+ * - Response envelope shapes: Authorize.net API docs (getHostedPaymentPage /
+ *   getTransactionDetails JSON examples).
+ * - transHashSHA2 algorithm + message format "^login^transId^amount^":
+ *   Authorize.net "Transaction hash upgrade guide" (HMAC-SHA512 over the
+ *   message keyed by the hex Signature Key, uppercase hex output).
+ * - Hash values below were computed with an INDEPENDENT implementation
+ *   (Python hmac/hashlib) at fixture-recording time; the RFC 4231 vector
+ *   additionally pins PHP's hash_hmac path itself.
+ */
+final class AuthorizeNetGatewayTest extends TestCase
+{
+    /** Even-length hex Signature Key used by the recorded vectors. */
+    private const SIG_KEY = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+
+    /** HMAC-SHA512 of "^ANet123^20987654321^9.99^" (the upgrade guide's example message) under SIG_KEY. */
+    private const VENDOR_FORMAT_HASH = '979854A69629480FA518ECF10D6CECF88736BB18E3DC02B869F3C7408921CF69002DA468889AC581D3BCBDDE107E719A5C6B0FD1A9011D2AC538BBD1C53EF4EA';
+
+    /** HMAC-SHA512 of "^acts_sandbox_login^8392017465^400.00^" under SIG_KEY. */
+    private const TX_400_HASH = '951351BFCA973DAAC2AFFE5BA223448BF759A80DC8A64E446045401440371EF9209F21C49FF477E3A7D48F37C938B46859D2660A9AF7C335C858BD2998006C7A';
+
+    /** RFC 4231 test case 2 (HMAC-SHA-512, key = 0x0b x 20, data = "Hi There"). */
+    private const RFC4231_TC2 = '87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854';
+
+    private const LOGIN = 'acts_sandbox_login';
+
+    /** Recorded getHostedPaymentPage response (shape per the API docs). */
+    private const TOKEN_RESPONSE = [
+        'getHostedPaymentPageResponse' => [
+            'messages' => ['resultCode' => 'Ok', 'message' => [['code' => 'I00001', 'text' => 'Successful.']]],
+            'token' => 'RECORDED-FORM-TOKEN',
+        ],
+    ];
+
+    /** @return array{0: AuthorizeNetGateway, 1: FakeAuthorizeNetApi} */
+    private function gateway(array $apiResponses, string $login = self::LOGIN, bool $sandbox = true): array
+    {
+        $fake = new FakeAuthorizeNetApi($apiResponses);
+        $gateway = new AuthorizeNetGateway($login, 'recorded-txn-key', self::SIG_KEY, $sandbox, $fake->handler());
+        return [$gateway, $fake];
+    }
+
+    private function intent(): PaymentIntent
+    {
+        return new PaymentIntent(
+            amountCents: 123_45,
+            orderDescription: 'Camp Week 1 - Alice Anderson',
+            invoiceNumber: 'INV-9',
+            returnUrl: 'https://camp.example/pay/return',
+            cancelUrl: 'https://camp.example/pay/cancel',
+            customer: ['firstName' => 'Alice', 'lastName' => 'Anderson', 'email' => 'alice@example.com'],
+        );
+    }
+
+    /* ------------------------------------------------------ contract */
+
+    public function testNameAndSupportedFlows(): void
+    {
+        [$gateway] = $this->gateway([]);
+
+        $this->assertSame('authorize_net', $gateway->name());
+        $this->assertSame([FlowType::Redirect], $gateway->supportedFlows(), 'Accept Hosted first; SIM/ServerPost is a follow-up');
+    }
+
+    /* ------------------------------------------------------ initiate */
+
+    public function testInitiateBuildsHostedPaymentPageRequestAndReturnsFormTarget(): void
+    {
+        [$gateway, $fake] = $this->gateway([self::TOKEN_RESPONSE]);
+
+        $result = $gateway->initiate($this->intent(), FlowType::Redirect);
+
+        $this->assertSame(FlowType::Redirect, $result->flow);
+        $this->assertSame('https://test.authorize.net/payment/payment', $result->target);
+        $this->assertSame(['token' => 'RECORDED-FORM-TOKEN'], $result->fields);
+
+        // The API call: sandbox endpoint, full documented request shape.
+        $this->assertCount(1, $fake->calls);
+        $call = $fake->calls[0];
+        $this->assertSame('https://apitest.authorize.net/xml/v1/schema/api.anetcli.service', $call['endpoint']);
+        $req = $call['request'];
+
+        $this->assertSame(self::LOGIN, $req['merchantAuthentication']['name']);
+        $this->assertSame('recorded-txn-key', $req['merchantAuthentication']['transactionKey']);
+        $this->assertSame('authCaptureTransaction', $req['transactionRequest']['transactionType']);
+        $this->assertSame('123.45', $req['transactionRequest']['amount'], 'cents -> 2-decimal dollars at the gateway boundary');
+        $this->assertSame('INV-9', $req['transactionRequest']['order']['invoiceNumber']);
+        $this->assertSame('Alice', $req['transactionRequest']['billTo']['firstName']);
+        $this->assertSame('alice@example.com', $req['transactionRequest']['customer']['email']);
+
+        $settings = $req['hostedPaymentSettings']['setting'];
+        $return = null;
+        foreach ($settings as $s) {
+            if ($s['settingName'] === 'hostedPaymentReturnOptions') {
+                $return = json_decode($s['settingValue'], true);
+            }
+        }
+        $this->assertNotNull($return, 'return options setting present');
+        $this->assertSame('https://camp.example/pay/return', $return['url']);
+        $this->assertFalse($return['showReceipt'], 'we render our own result page from the verified response');
+
+        // Card data never enters our process: nothing card-shaped in the payload.
+        $json = json_encode($req);
+        foreach (['cardNumber', 'cardCode', 'bankAccount'] as $forbidden) {
+            $this->assertStringNotContainsString($forbidden, (string) $json, "payload must not contain {$forbidden}");
+        }
+    }
+
+    public function testInitiateUsesProductionEndpointsWhenConfigured(): void
+    {
+        [$gateway, $fake] = $this->gateway([self::TOKEN_RESPONSE], sandbox: false);
+
+        $result = $gateway->initiate($this->intent(), FlowType::Redirect);
+
+        $this->assertSame('https://accept.authorize.net/payment/payment', $result->target);
+        $this->assertSame('https://api.authorize.net/xml/v1/schema/api.anetcli.service', $fake->calls[0]['endpoint']);
+    }
+
+    public function testInitiateRejectsUnsupportedFlow(): void
+    {
+        [$gateway] = $this->gateway([]);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $gateway->initiate($this->intent(), FlowType::ServerPost);
+    }
+
+    public function testInitiateRejectsNonPositiveAmount(): void
+    {
+        [$gateway] = $this->gateway([]);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $gateway->initiate(new PaymentIntent(0, 'x', 'INV-0', 'https://camp.example/return'), FlowType::Redirect);
+    }
+
+    public function testInitiateThrowsWhenApiReportsError(): void
+    {
+        [$gateway] = $this->gateway([
+            ['getHostedPaymentPageResponse' => [
+                'messages' => ['resultCode' => 'Error', 'message' => [['code' => 'E00010', 'text' => 'Invalid API Login ID.']]],
+            ]],
+        ]);
+
+        try {
+            $gateway->initiate($this->intent(), FlowType::Redirect);
+            $this->fail('expected the API error to be thrown');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('Invalid API Login ID', $e->getMessage());
+        }
+    }
+
+    /* ------------------------------------------- transHashSHA2 verify */
+
+    public function testVerifyTransHashAcceptsRecordedVendorFormatFixture(): void
+    {
+        [$gateway] = $this->gateway([], login: 'ANet123');
+
+        // The upgrade guide's exact example message: ^ANet123^20987654321^9.99^
+        $this->assertTrue($gateway->verifyTransHash('20987654321', '9.99', self::VENDOR_FORMAT_HASH));
+        // Authorize.net emits uppercase hex; comparison must be case-insensitive.
+        $this->assertTrue($gateway->verifyTransHash('20987654321', '9.99', strtolower(self::VENDOR_FORMAT_HASH)));
+    }
+
+    public function testVerifyTransHashRejectsTamperedAmount(): void
+    {
+        [$gateway] = $this->gateway([]);
+
+        $this->assertFalse(
+            $gateway->verifyTransHash('8392017465', '400.01', self::TX_400_HASH),
+            'a one-cent change to the amount must fail verification',
+        );
+    }
+
+    public function testVerifyTransHashRejectsWrongKey(): void
+    {
+        $fake = new FakeAuthorizeNetApi([]);
+        $gateway = new AuthorizeNetGateway(self::LOGIN, 'k', str_repeat('cd', 32), true, $fake->handler());
+
+        $this->assertFalse($gateway->verifyTransHash('8392017465', '400.00', self::TX_400_HASH));
+    }
+
+    public function testHmacSha512PathMatchesRfc4231Vector(): void
+    {
+        // Independent anchor for the hash_hmac path verifyTransHash() relies on.
+        $this->assertSame(
+            self::RFC4231_TC2,
+            hash_hmac('sha512', 'Hi There', hex2bin(str_repeat('0b', 20))),
+        );
+    }
+
+    public function testVerifyTransHashRejectsOddLengthSignatureKey(): void
+    {
+        $fake = new FakeAuthorizeNetApi([]);
+        $gateway = new AuthorizeNetGateway(self::LOGIN, 'k', 'abc', true, $fake->handler());
+
+        $this->expectException(\InvalidArgumentException::class);
+        $gateway->verifyTransHash('1', '9.99', 'X');
+    }
+
+    public function testVerifyTransHashRefusesWithoutSignatureKey(): void
+    {
+        $fake = new FakeAuthorizeNetApi([]);
+        $gateway = new AuthorizeNetGateway(self::LOGIN, 'k', '', true, $fake->handler());
+
+        $this->expectException(\RuntimeException::class);
+        $gateway->verifyTransHash('1', '9.99', 'X');
+    }
+
+    /* ------------------------------------------------ handleResponse */
+
+    public function testHandleResponseVerifiesAndMapsApprovedTransaction(): void
+    {
+        [$gateway, $fake] = $this->gateway([
+            [
+                'getTransactionDetailsResponse' => [
+                    'messages' => ['resultCode' => 'Ok'],
+                    'transaction' => [
+                        'id' => '8392017465',
+                        'amount' => '400.00',
+                        'resultCode' => 'Ok',
+                        'payment' => ['maskedPan' => 'XXXX-XXXX-XXXX-1111'],
+                        'transHashSHA2' => self::TX_400_HASH,
+                    ],
+                ],
+            ],
+        ]);
+
+        $result = $gateway->handleResponse(new ServerRequest(query: ['transactionId' => '8392017465']));
+
+        $this->assertTrue($result->approved);
+        $this->assertSame('8392017465', $result->gatewayTxId);
+        $this->assertSame(40_000, $result->amountCents);
+        $this->assertSame('1111', $result->cardLast4, 'metadata only - masked PAN last4 as returned');
+
+        // Verification path: the gateway fetched the transaction by id.
+        $this->assertCount(1, $fake->calls);
+        $this->assertSame(['refTransactionId' => '8392017465'], $fake->calls[0]['request']['getTransactionDetailsRequest']);
+    }
+
+    public function testHandleResponseMapsDeclinedTransaction(): void
+    {
+        [$gateway] = $this->gateway([
+            [
+                'getTransactionDetailsResponse' => [
+                    'messages' => ['resultCode' => 'Ok'],
+                    'transaction' => [
+                        'id' => '8392017465',
+                        'amount' => '400.00',
+                        'resultCode' => 'declined',
+                        'transHashSHA2' => self::TX_400_HASH, // hash covers login^id^amount, not the outcome
+                    ],
+                ],
+            ],
+        ]);
+
+        $result = $gateway->handleResponse(new ServerRequest(query: ['transactionId' => '8392017465']));
+
+        $this->assertFalse($result->approved);
+        $this->assertSame('8392017465', $result->gatewayTxId);
+        $this->assertNull($result->cardLast4, 'no card metadata for a declined transaction');
+    }
+
+    public function testHandleResponseRejectsWhenHashDoesNotVerify(): void
+    {
+        // Response claims 400.01 but carries the hash of 400.00: never trusted.
+        [$gateway] = $this->gateway([
+            [
+                'getTransactionDetailsResponse' => [
+                    'messages' => ['resultCode' => 'Ok'],
+                    'transaction' => [
+                        'id' => '8392017465',
+                        'amount' => '400.01',
+                        'resultCode' => 'Ok',
+                        'transHashSHA2' => self::TX_400_HASH,
+                    ],
+                ],
+            ],
+        ]);
+
+        $result = $gateway->handleResponse(new ServerRequest(query: ['transactionId' => '8392017465']));
+
+        $this->assertFalse($result->approved, 'hash mismatch must yield a non-approved result');
+        $this->assertStringContainsString('verification failed', $result->reason);
+    }
+
+    public function testHandleResponseWithoutTransactionIdIsRejected(): void
+    {
+        [$gateway, $fake] = $this->gateway([]);
+
+        $result = $gateway->handleResponse(new ServerRequest());
+
+        $this->assertFalse($result->approved);
+        $this->assertStringContainsString('no transaction id', $result->reason);
+        $this->assertCount(0, $fake->calls, 'nothing is fetched (or trusted) without a transaction id');
+    }
+
+    /* ------------------------------------------------- other methods */
+
+    public function testRefundRequiresTheSimFlow(): void
+    {
+        [$gateway] = $this->gateway([]);
+
+        $this->expectException(\BadMethodCallException::class);
+        $gateway->refund('8392017465', '400.00');
+    }
+
+    public function testHandleWebhookIsNotApplicable(): void
+    {
+        [$gateway] = $this->gateway([]);
+
+        $this->assertNull($gateway->handleWebhook(new ServerRequest()));
+    }
+}
