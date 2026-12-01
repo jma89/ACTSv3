@@ -127,9 +127,11 @@ final class VoucherServiceTest extends TestCase
         $this->assertSame('deposit_paid', $reg['status'], 'the 200.00 credit covers the 50.00 deposit');
         $this->assertSame(20_000, SlotRepository::cents($reg['amount_paid']));
 
-        // Liability fully released: net posting is zero and no balance remains.
+        // This voucher's liability is fully released: purchase (-20_000) and
+        // redemption (+20_000) net to zero. The class-global net also carries
+        // test01's unredeemed voucher - the global invariant is checked there.
         $liabilityNet = SlotRepository::cents(
-            self::$pdo->query("SELECT COALESCE(SUM(amount), 0) FROM ledger_entries WHERE entry_type = 'voucher_liability'")->fetchColumn(),
+            self::$pdo->query("SELECT COALESCE(SUM(amount), 0) FROM ledger_entries WHERE entry_type = 'voucher_liability' AND voucher_id = $v")->fetchColumn(),
         );
         $this->assertSame(0, $liabilityNet);
     }
