@@ -6,6 +6,11 @@ namespace Acts\Application;
 
 use Acts\Domain\StatusCalculator;
 use Acts\Domain\VoucherApplier;
+use Acts\Payment\FlowType;
+use Acts\Payment\InitiationResult;
+use Acts\Payment\PaymentGateway;
+use Acts\Payment\PaymentIntent;
+use Acts\Payment\PaymentResult;
 use Acts\Persistence\OccurrenceRepository;
 use Acts\Persistence\SlotRepository;
 use PDO;
@@ -25,6 +30,13 @@ use PDO;
  *   their ledger posting is the exact reversal of the payment
  *   (receivable +X, cash -X). There is no 'refund' ledger entry type.
  *
+ * Gateway wiring (docs section 3): an OPTIONAL PaymentGateway can be injected
+ * (the constructor param keeps every existing call site unchanged).
+ * initiatePayment() builds the PaymentIntent from the open invoice's
+ * remaining balance; settleGatewayPayment() records a VERIFIED PaymentResult
+ * with idempotency on (gateway_name, gateway_tx_id); refundViaGateway()
+ * guards first, then moves the money, then records the signed refund.
+ *
  * Money is integer cents in this layer; DECIMAL(10,2) only at the DB boundary.
  */
 final class RegistrationService
@@ -32,8 +44,10 @@ final class RegistrationService
     private SlotRepository $slots;
     private OccurrenceRepository $occurrences;
 
-    public function __construct(private readonly PDO $db)
-    {
+    public function __construct(
+        private readonly PDO $db,
+        private readonly ?PaymentGateway $gateway = null,
+    ) {
         $this->slots = new SlotRepository($db);
         $this->occurrences = new OccurrenceRepository($db);
     }
@@ -243,6 +257,180 @@ final class RegistrationService
     }
 
     /**
+     * Begin a gateway payment for the registration's open invoice: builds the
+     * PaymentIntent from the invoice's REMAINING balance (and the profile's
+     * name/email - never card data) and delegates to the injected gateway.
+     *
+     * The returned InitiationResult carries where to POST the form token;
+     * the customer completes the payment on the processor's hosted page, and
+     * the verified result comes back through settleGatewayPayment(). Flow
+     * negotiation via system_properties is a framework-layer concern;
+     * Redirect is the flow implemented for Authorize.net (roadmap).
+     *
+     * @throws \RuntimeException when no gateway is configured, the
+     *         registration has no invoice, or the invoice is already settled
+     */
+    public function initiatePayment(int $registrationId, string $returnUrl, ?string $cancelUrl = null): InitiationResult
+    {
+        if ($this->gateway === null) {
+            throw new \RuntimeException('no payment gateway configured');
+        }
+
+        $st = $this->db->prepare("SELECT id, amount_due, amount_paid FROM invoices WHERE registration_id = ? AND status <> 'void'");
+        $st->execute([$registrationId]);
+        $inv = $st->fetch();
+        if ($inv === false) {
+            throw new \RuntimeException("registration {$registrationId} has no invoice");
+        }
+
+        $remaining = SlotRepository::cents($inv['amount_due']) - SlotRepository::cents($inv['amount_paid']);
+        if ($remaining <= 0) {
+            throw new \RuntimeException("invoice for registration {$registrationId} is already settled");
+        }
+
+        $st = $this->db->prepare(
+            'SELECT o.name AS occurrence_name, p.first_name, p.last_name, p.email
+               FROM registrations r
+               JOIN occurrences o ON o.id = r.occurrence_id
+               LEFT JOIN profiles p ON p.id = r.profile_id
+              WHERE r.id = ?'
+        );
+        $st->execute([$registrationId]);
+        $ctx = (array) $st->fetch();
+
+        // Customer prefill: names/email only - never card data.
+        $customer = [];
+        if (($ctx['first_name'] ?? null) !== null) {
+            $customer['firstName'] = (string) $ctx['first_name'];
+            $customer['lastName']  = (string) $ctx['last_name'];
+        }
+        if (($ctx['email'] ?? null) !== null) {
+            $customer['email'] = (string) $ctx['email'];
+        }
+
+        $occName     = (string) ($ctx['occurrence_name'] ?? '');
+        $description = $occName !== '' ? "{$occName} (registration {$registrationId})" : "Registration {$registrationId}";
+
+        $intent = new PaymentIntent(
+            amountCents: $remaining,
+            orderDescription: $description,
+            invoiceNumber: (string) $inv['id'],
+            returnUrl: $returnUrl,
+            cancelUrl: $cancelUrl,
+            customer: $customer,
+        );
+
+        return $this->gateway->initiate($intent, FlowType::Redirect);
+    }
+
+    /**
+     * Record a VERIFIED gateway payment (docs section 3). The caller obtains
+     * the PaymentResult from gateway->handleResponse()/handleWebhook() -
+     * which verify the processor's signature/hash BEFORE trusting anything -
+     * and hands the approved result here.
+     *
+     * Idempotent on (gateway_name, gateway_tx_id): the return URL and a
+     * webhook may both arrive; the second is a no-op (UNIQUE KEY
+     * uq_pay_gateway_tx is the final arbiter under concurrency). Recording
+     * itself is the standard recordMoney core - invoice update, status
+     * recompute, FIFO deposit timestamp, history, signed payments row,
+     * balanced ledger entries, slot rebalance - in one transaction.
+     */
+    public function settleGatewayPayment(int $registrationId, PaymentResult $result): void
+    {
+        if ($this->gateway === null) {
+            throw new \RuntimeException('no payment gateway configured');
+        }
+        if (!$result->approved) {
+            throw new \RuntimeException('refusing to settle a non-approved payment result');
+        }
+        if ($result->amountCents <= 0) {
+            throw new \InvalidArgumentException('settled amount must be positive cents');
+        }
+
+        $gatewayName = $this->gateway->name();
+        $last4 = $result->cardLast4 === null ? null : substr($result->cardLast4, -4);
+
+        $this->runInTransaction(function () use ($registrationId, $result, $gatewayName, $last4): void {
+            $st = $this->db->prepare('SELECT COUNT(*) FROM payments WHERE gateway_name = ? AND gateway_tx_id = ?');
+            $st->execute([$gatewayName, $result->gatewayTxId]);
+            if ((int) $st->fetchColumn() > 0) {
+                return; // the second arrival of the same gateway transaction
+            }
+
+            try {
+                $this->recordMoney(
+                    registrationId: $registrationId,
+                    deltaCents: $result->amountCents,
+                    method: 'cc',
+                    gatewayTxId: $result->gatewayTxId,
+                    gatewayName: $gatewayName,
+                    ledgerEntries: [
+                        ['cash', $result->amountCents, 'payment'],
+                        ['receivable', -$result->amountCents, 'payment'],
+                    ],
+                    at: null,
+                    cardLast4: $last4,
+                );
+            } catch (\PDOException $e) {
+                if (($e->errorInfo[1] ?? null) === 1062) {
+                    return; // concurrent duplicate arrival - the unique key made it a no-op
+                }
+                throw $e;
+            }
+        });
+    }
+
+    /**
+     * Refund through the gateway, then record the signed refund row (handover
+     * §4 item 10: negative payments row, exact-reversal ledger posting,
+     * anchored to the refund's OWN gateway tx id).
+     *
+     * Order of operations: guards run first, then the gateway moves the money,
+     * then the DB records it. The pre-checks make the common failure modes
+     * throw BEFORE any money moves; a successful gateway refund whose DB
+     * record later fails would leave an unrecorded refund (reconcile via the
+     * gateway tx id) - accepted for the deliberately-boring architecture.
+     */
+    public function refundViaGateway(int $registrationId, int $cents, string $gatewayTxId): void
+    {
+        if ($this->gateway === null) {
+            throw new \RuntimeException('no payment gateway configured');
+        }
+        if ($cents <= 0) {
+            throw new \InvalidArgumentException('refund amount must be positive cents');
+        }
+
+        // Guard 1: the original payment belongs to this registration.
+        $st = $this->db->prepare(
+            'SELECT COUNT(*) FROM payments p JOIN invoices i ON i.id = p.invoice_id
+              WHERE p.gateway_tx_id = ? AND i.registration_id = ?'
+        );
+        $st->execute([$gatewayTxId, $registrationId]);
+        if ((int) $st->fetchColumn() === 0) {
+            throw new \RuntimeException("no payment {$gatewayTxId} for registration {$registrationId}");
+        }
+
+        // Guard 2: never call the gateway for a refund the DB would reject -
+        // a successful gateway refund followed by a rejected DB record would
+        // strand an unrecorded refund.
+        $st = $this->db->prepare('SELECT amount_paid FROM registrations WHERE id = ?');
+        $st->execute([$registrationId]);
+        $paid = $st->fetchColumn();
+        if ($paid === false || SlotRepository::cents($paid) - $cents < 0) {
+            throw new \RuntimeException("over-refund on registration {$registrationId}");
+        }
+
+        // Move the money (external call), then record it (local transaction).
+        $refund = $this->gateway->refund($gatewayTxId, SlotRepository::money($cents));
+        if (!$refund->success) {
+            throw new \RuntimeException('gateway refund failed: ' . $refund->reason);
+        }
+
+        $this->refund($registrationId, $cents, 'cc', $refund->gatewayTxId, $this->gateway->name());
+    }
+
+    /**
      * Money-movement core (extracted from the CampSeasonFlowTest fixture):
      * registration + invoice update, status recompute preserving the FIFO
      * deposit timestamp, status history, signed payments row, ledger posting
@@ -259,6 +447,7 @@ final class RegistrationService
         ?string $gatewayName,
         array $ledgerEntries,
         ?\DateTimeImmutable $at,
+        ?string $cardLast4 = null,
     ): void {
         $db = $this->db;
         $now = ($at ?? new \DateTimeImmutable())->format('Y-m-d H:i:s');
@@ -308,11 +497,12 @@ final class RegistrationService
               WHERE id = ?'
         )->execute([SlotRepository::money($deltaCents), SlotRepository::money($deltaCents), $invoiceId]);
 
-        // Signed: payments positive, refunds negative. Metadata only - never PAN/CVV.
+        // Signed: payments positive, refunds negative. Metadata only - never PAN/CVV;
+        // card_last4 only as returned by the gateway.
         $db->prepare(
-            'INSERT INTO payments (profile_id, invoice_id, amount, method, gateway_name, gateway_tx_id)
-             VALUES (?, ?, ?, ?, ?, ?)'
-        )->execute([(int) $reg['profile_id'], $invoiceId, SlotRepository::money($deltaCents), $method, $gatewayName, $gatewayTxId]);
+            'INSERT INTO payments (profile_id, invoice_id, amount, method, gateway_name, gateway_tx_id, card_last4)
+             VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )->execute([(int) $reg['profile_id'], $invoiceId, SlotRepository::money($deltaCents), $method, $gatewayName, $gatewayTxId, $cardLast4]);
 
         // Derived entries only: every set is balanced by construction (zero-sum rule).
         $insert = $db->prepare(
