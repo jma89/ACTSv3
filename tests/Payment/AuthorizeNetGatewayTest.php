@@ -260,9 +260,14 @@ final class AuthorizeNetGatewayTest extends TestCase
         $this->assertSame(40_000, $result->amountCents);
         $this->assertSame('1111', $result->cardLast4, 'metadata only - masked PAN last4 as returned');
 
-        // Verification path: the gateway fetched the transaction by id.
+        // Verification path: the gateway fetched the transaction by id -
+        // live-verified shape (merchantAuthentication + transId; the docs'
+        // refTransactionId is rejected by the schema with E00003).
         $this->assertCount(1, $fake->calls);
-        $this->assertSame(['refTransactionId' => '8392017465'], $fake->calls[0]['request']['getTransactionDetailsRequest']);
+        $gtd = $fake->calls[0]['request']['getTransactionDetailsRequest'];
+        $this->assertSame(['merchantAuthentication', 'transId'], array_keys($gtd));
+        $this->assertSame(self::LOGIN, $gtd['merchantAuthentication']['name']);
+        $this->assertSame('8392017465', $gtd['transId']);
     }
 
     public function testHandleResponseMapsDeclinedTransaction(): void
@@ -307,6 +312,19 @@ final class AuthorizeNetGatewayTest extends TestCase
         $this->assertStringContainsString('verification failed', $result->reason);
     }
 
+    public function testHandleResponseApiErrorThrows(): void
+    {
+        // EXACTLY the response the live probe recorded for an unknown id
+        // (2026-12-04): a structured API error, never a silent result.
+        [$gateway] = $this->gateway([
+            ['messages' => ['resultCode' => 'Error', 'message' => [['code' => 'E00040', 'text' => 'The record cannot be found.']]]],
+        ]);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('record cannot be found');
+        $gateway->handleResponse(new ServerRequest(query: ['transactionId' => '999999999999']));
+    }
+
     public function testHandleResponseWithoutTransactionIdIsRejected(): void
     {
         [$gateway, $fake] = $this->gateway([]);
@@ -320,12 +338,63 @@ final class AuthorizeNetGatewayTest extends TestCase
 
     /* ------------------------------------------------- other methods */
 
-    public function testRefundRequiresTheSimFlow(): void
-    {
-        [$gateway] = $this->gateway([]);
+    /* --------------------------------------------------------- refund */
 
-        $this->expectException(\BadMethodCallException::class);
-        $gateway->refund('8392017465', '400.00');
+    public function testRefundBuildsRefundTransactionRequest(): void
+    {
+        [$gateway, $fake] = $this->gateway([
+            // Flat success fixture. The success-path shape is per the API docs
+            // and awaits live verification with a real transaction (browser
+            // round-trip) - the error path below IS live-verified by the probe.
+            ['messages' => ['resultCode' => 'Ok'], 'transaction' => ['id' => '99887766', 'responseCode' => 1]],
+        ]);
+
+        $result = $gateway->refund('8392017465', '400.00');
+
+        $this->assertTrue($result->success);
+        $this->assertSame('99887766', $result->gatewayTxId, "the refund's own transaction id");
+
+        $req = $fake->calls[0]['request'];
+        $this->assertSame(['createTransactionRequest'], array_keys($req), 'single root property');
+        $root = $req['createTransactionRequest'];
+        $this->assertSame(self::LOGIN, $root['merchantAuthentication']['name']);
+        $this->assertSame('refundTransaction', $root['transactionRequest']['transactionType']);
+        // Live-verified XSD quirk (2026-12-04): amount must precede refTransId.
+        $this->assertSame(['transactionType', 'amount', 'refTransId'], array_keys($root['transactionRequest']));
+        $this->assertSame('8392017465', $root['transactionRequest']['refTransId']);
+        $this->assertSame('400.00', $root['transactionRequest']['amount']);
+    }
+
+    public function testRefundApiErrorThrows(): void
+    {
+        // EXACTLY the response the live probe recorded for a nonexistent
+        // original transaction (2026-12-04): a structured API error, never
+        // a silent success.
+        [$gateway] = $this->gateway([
+            ['messages' => ['resultCode' => 'Error', 'message' => [['code' => 'E00027', 'text' => 'The transaction was unsuccessful.']]]],
+        ]);
+
+        try {
+            $gateway->refund('999999999999', '1.00');
+            $this->fail('expected the API error to be thrown');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('unsuccessful', $e->getMessage());
+        }
+    }
+
+    public function testRefundRejectsInvalidInput(): void
+    {
+        [$gateway, $fake] = $this->gateway([]);
+
+        foreach ([['', '400.00'], ['8392017465', '0.00'], ['8392017465', '-5.00'], ['8392017465', 'abc'], ['8392017465', '10']] as [$txId, $amount]) {
+            try {
+                $gateway->refund($txId, $amount);
+                $this->fail("expected InvalidArgumentException for tx='{$txId}' amount='{$amount}'");
+            } catch (\InvalidArgumentException) {
+                // expected
+            }
+        }
+        $this->assertCount(0, $fake->calls, 'invalid input never reaches the API');
     }
 
     public function testHandleWebhookIsNotApplicable(): void

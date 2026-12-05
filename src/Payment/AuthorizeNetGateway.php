@@ -20,7 +20,9 @@ namespace Acts\Payment;
  *                    per Authorize.net's transaction hash upgrade guide)
  *                    BEFORE trusting any of it.
  *
- * Not yet implemented: ServerPost (SIM) - including refund(), which needs SIM.
+ * refund() uses the modern API's refundTransaction - no card data, no SIM;
+ * the earlier "refund requires SIM" assumption is void. ServerPost (SIM)
+ * remains unimplemented and OPTIONAL: Accept Hosted covers the payment flow.
  *
  * The HTTP transport is injected (callable(endpoint, request): {status, body})
  * so the whole flow is unit-testable offline with recorded fixtures; the
@@ -115,10 +117,7 @@ final class AuthorizeNetGateway implements PaymentGateway
         // properties") - same shape as the vendor docs example.
         $request = [
             'getHostedPaymentPageRequest' => [
-                'merchantAuthentication' => [
-                    'name'           => $this->apiLoginId,
-                    'transactionKey' => $this->transactionKey,
-                ],
+                'merchantAuthentication' => $this->merchantAuth(),
                 'transactionRequest'    => $transactionRequest,
                 'hostedPaymentSettings' => [
                     'setting' => [
@@ -153,7 +152,16 @@ final class AuthorizeNetGateway implements PaymentGateway
             return new PaymentResult(false, '', 0, null, 'no transaction id in the return request');
         }
 
-        $envelope = $this->callApi(['getTransactionDetailsRequest' => ['refTransactionId' => $transId]]);
+        // Live-verified (2026-12-04): the schema accepts merchantAuthentication
+        // + 'transId' (E00040 for an unknown id); the docs' 'refTransactionId'
+        // is rejected with E00003 (valid children: clientId, refId, transId,
+        // transrefId).
+        $envelope = $this->callApi([
+            'getTransactionDetailsRequest' => [
+                'merchantAuthentication' => $this->merchantAuth(),
+                'transId'                => $transId,
+            ],
+        ]);
         // Same flat-vs-nested tolerance as initiate(); the details shape has
         // not been live-verified yet (needs a real transaction).
         $details = $envelope['getTransactionDetailsResponse'] ?? $envelope;
@@ -185,10 +193,57 @@ final class AuthorizeNetGateway implements PaymentGateway
         return null;
     }
 
+    /**
+     * Refund via the modern API's refundTransaction (no card data, no SIM).
+     * $amount is a positive 2-decimal dollar string; the API validates the
+     * original transaction ($gatewayTxId). On success the returned
+     * gatewayTxId is the refund's OWN transaction id when the API reports
+     * one. API-level errors throw (callApi) - a thrown error never means
+     * "refund failed silently"; the caller must not record anything.
+     *
+     * NOTE: the success-path response shape (transaction.responseCode === 1)
+     * is per the API docs and unit-tested, but not yet live-verified - that
+     * needs a real transaction (the browser round-trip).
+     */
     public function refund(string $gatewayTxId, string $amount): RefundResult
     {
-        throw new \BadMethodCallException(
-            'Authorize.net refunds require the SIM (ServerPost) flow, which is not implemented yet (Accept Hosted milestone)',
+        if ($gatewayTxId === '') {
+            throw new \InvalidArgumentException('gateway transaction id is required');
+        }
+        if (preg_match('/^\d+\.\d{2}$/', $amount) !== 1 || (float) $amount <= 0.0) {
+            throw new \InvalidArgumentException("refund amount must be a positive 2-decimal dollar string, got '{$amount}'");
+        }
+
+        $envelope = $this->callApi([
+            'createTransactionRequest' => [
+                'merchantAuthentication' => $this->merchantAuth(),
+                'transactionRequest' => [
+                    'transactionType' => 'refundTransaction',
+                    // Live-verified quirk (2026-12-04): this XSD is ORDER-
+                    // sensitive - 'amount' must precede 'refTransId' or the
+                    // schema rejects the body (E00003).
+                    'amount'     => $amount,
+                    'refTransId' => $gatewayTxId,
+                ],
+            ],
+        ]);
+
+        // callApi() threw on any API-level error, so reaching here means the
+        // original transaction was found; the transaction-level outcome is
+        // responseCode (1 = approved) per the API docs.
+        $details = $envelope['createTransactionResponse'] ?? $envelope;
+        $tx      = (array) ($details['transaction'] ?? []);
+
+        $responseCode = $tx['responseCode'] ?? null;
+        $approved     = ($responseCode === 1 || $responseCode === '1');
+        $refundTxId   = (string) ($tx['id'] ?? $tx['transId'] ?? '');
+
+        return new RefundResult(
+            success: $approved,
+            gatewayTxId: $refundTxId !== '' ? $refundTxId : $gatewayTxId,
+            reason: $approved
+                ? 'refund approved'
+                : 'refund not approved (responseCode ' . (is_scalar($responseCode) ? (string) $responseCode : 'none') . ')',
         );
     }
 
@@ -214,6 +269,12 @@ final class AuthorizeNetGateway implements PaymentGateway
     }
 
     /* ------------------------------------------------------ internals */
+
+    /** @return array{name: string, transactionKey: string} */
+    private function merchantAuth(): array
+    {
+        return ['name' => $this->apiLoginId, 'transactionKey' => $this->transactionKey];
+    }
 
     /**
      * POST a JSON request to the Authorize.net API. Infrastructure failures
