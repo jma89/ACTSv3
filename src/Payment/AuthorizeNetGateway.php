@@ -31,8 +31,11 @@ final class AuthorizeNetGateway implements PaymentGateway
 {
     public const NAME = 'authorize_net';
 
-    private const API_SANDBOX     = 'https://apitest.authorize.net/xml/v1/schema/api.anetcli.service';
-    private const API_PRODUCTION  = 'https://api.authorize.net/xml/v1/schema/api.anetcli.service';
+    // The path says "xml" for historical reasons; with Content-Type:
+    // application/json the same endpoint accepts/returns JSON (verified live
+    // 2026-12-04: the /xml/v1/schema/api.anetcli.service guess 404s).
+    private const API_SANDBOX     = 'https://apitest.authorize.net/xml/v1/request.api';
+    private const API_PRODUCTION  = 'https://api.authorize.net/xml/v1/request.api';
     private const FORM_SANDBOX    = 'https://test.authorize.net/payment/payment';
     private const FORM_PRODUCTION = 'https://accept.authorize.net/payment/payment';
 
@@ -98,29 +101,40 @@ final class AuthorizeNetGateway implements PaymentGateway
             $transactionRequest['customer'] = ['email' => $intent->customer['email']];
         }
 
+        // Note (live-verified 2026-12-04): the API validates that the return
+        // URL points at a real, resolvable domain - reserved/unresolvable
+        // hosts (e.g. .example) are rejected with a misleading E00013
+        // "must begin with http:// or https://".
         $returnOptions = ['showReceipt' => false, 'url' => $intent->returnUrl];
         if ($intent->cancelUrl !== null) {
             $returnOptions['cancelUrl'] = $intent->cancelUrl;
         }
 
+        // The API requires a SINGLE root property (verified live 2026-12-04:
+        // an unwrapped body is rejected with "JSON root object has multiple
+        // properties") - same shape as the vendor docs example.
         $request = [
-            'merchantAuthentication' => [
-                'name'           => $this->apiLoginId,
-                'transactionKey' => $this->transactionKey,
-            ],
-            'transactionRequest'    => $transactionRequest,
-            'hostedPaymentSettings' => [
-                'setting' => [
-                    [
-                        'settingName'  => 'hostedPaymentReturnOptions',
-                        'settingValue' => json_encode($returnOptions),
+            'getHostedPaymentPageRequest' => [
+                'merchantAuthentication' => [
+                    'name'           => $this->apiLoginId,
+                    'transactionKey' => $this->transactionKey,
+                ],
+                'transactionRequest'    => $transactionRequest,
+                'hostedPaymentSettings' => [
+                    'setting' => [
+                        [
+                            'settingName'  => 'hostedPaymentReturnOptions',
+                            'settingValue' => json_encode($returnOptions),
+                        ],
                     ],
                 ],
             ],
         ];
 
         $envelope = $this->callApi($request);
-        $token = (string) ($envelope['getHostedPaymentPageResponse']['token'] ?? '');
+        // Flat JSON response in reality ({"token": ..., "messages": ...});
+        // the nested envelope name is tolerated as a fallback.
+        $token = (string) ($envelope['token'] ?? $envelope['getHostedPaymentPageResponse']['token'] ?? '');
         if ($token === '') {
             throw new \RuntimeException('Authorize.net returned no form token');
         }
@@ -140,7 +154,10 @@ final class AuthorizeNetGateway implements PaymentGateway
         }
 
         $envelope = $this->callApi(['getTransactionDetailsRequest' => ['refTransactionId' => $transId]]);
-        $tx = (array) ($envelope['getTransactionDetailsResponse']['transaction'] ?? []);
+        // Same flat-vs-nested tolerance as initiate(); the details shape has
+        // not been live-verified yet (needs a real transaction).
+        $details = $envelope['getTransactionDetailsResponse'] ?? $envelope;
+        $tx = (array) ($details['transaction'] ?? []);
 
         // Verify BEFORE trusting anything (docs section 3).
         $amountStr = (string) ($tx['amount'] ?? '');
@@ -214,17 +231,31 @@ final class AuthorizeNetGateway implements PaymentGateway
         if ($status !== 200) {
             throw new \RuntimeException("Authorize.net API transport failure (HTTP {$status})");
         }
-        $decoded = json_decode((string) ($raw['body'] ?? ''), true);
+        // Authorize.net's JSON responses carry a UTF-8 BOM; json_decode
+        // rejects it, so strip it before decoding.
+        $body = (string) ($raw['body'] ?? '');
+        $decoded = json_decode((string) preg_replace('/^\xEF\xBB\xBF/', '', $body), true);
         if (!is_array($decoded)) {
-            throw new \RuntimeException('Authorize.net API returned a non-JSON body');
+            throw new \RuntimeException('Authorize.net API returned a non-JSON body: ' . substr($body, 0, 200));
         }
 
-        foreach ($decoded as $envelope) {
-            if (is_array($envelope) && isset($envelope['messages']['resultCode'])
-                && $envelope['messages']['resultCode'] !== 'Ok'
-            ) {
+        // The JSON API answers FLAT ({"token": ..., "messages": ...} - live-
+        // verified 2026-12-04); the XML-style nested envelope
+        // ({"getHostedPaymentPageResponse": {...}}) is tolerated too.
+        $roots = [];
+        if (isset($decoded['messages'])) {
+            $roots[] = $decoded;
+        }
+        foreach ($decoded as $value) {
+            if (is_array($value) && isset($value['messages'])) {
+                $roots[] = $value;
+            }
+        }
+        foreach ($roots as $root) {
+            $resultCode = (string) ($root['messages']['resultCode'] ?? 'Ok');
+            if ($resultCode !== 'Ok') {
                 $text = '';
-                foreach ((array) ($envelope['messages']['message'] ?? []) as $m) {
+                foreach ((array) ($root['messages']['message'] ?? []) as $m) {
                     $text .= (string) ($m['text'] ?? '');
                 }
                 throw new \RuntimeException('Authorize.net API error: ' . trim($text));

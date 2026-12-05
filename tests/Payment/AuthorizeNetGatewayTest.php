@@ -41,12 +41,11 @@ final class AuthorizeNetGatewayTest extends TestCase
 
     private const LOGIN = 'acts_sandbox_login';
 
-    /** Recorded getHostedPaymentPage response (shape per the API docs). */
+    /** Recorded getHostedPaymentPage response - FLAT shape, exactly as the
+     *  live API returns it (verified 2026-12-04), BOM aside. */
     private const TOKEN_RESPONSE = [
-        'getHostedPaymentPageResponse' => [
-            'messages' => ['resultCode' => 'Ok', 'message' => [['code' => 'I00001', 'text' => 'Successful.']]],
-            'token' => 'RECORDED-FORM-TOKEN',
-        ],
+        'messages' => ['resultCode' => 'Ok', 'message' => [['code' => 'I00001', 'text' => 'Successful.']]],
+        'token' => 'RECORDED-FORM-TOKEN',
     ];
 
     /** @return array{0: AuthorizeNetGateway, 1: FakeAuthorizeNetApi} */
@@ -94,18 +93,22 @@ final class AuthorizeNetGatewayTest extends TestCase
         // The API call: sandbox endpoint, full documented request shape.
         $this->assertCount(1, $fake->calls);
         $call = $fake->calls[0];
-        $this->assertSame('https://apitest.authorize.net/xml/v1/schema/api.anetcli.service', $call['endpoint']);
+        $this->assertSame('https://apitest.authorize.net/xml/v1/request.api', $call['endpoint']);
         $req = $call['request'];
 
-        $this->assertSame(self::LOGIN, $req['merchantAuthentication']['name']);
-        $this->assertSame('recorded-txn-key', $req['merchantAuthentication']['transactionKey']);
-        $this->assertSame('authCaptureTransaction', $req['transactionRequest']['transactionType']);
-        $this->assertSame('123.45', $req['transactionRequest']['amount'], 'cents -> 2-decimal dollars at the gateway boundary');
-        $this->assertSame('INV-9', $req['transactionRequest']['order']['invoiceNumber']);
-        $this->assertSame('Alice', $req['transactionRequest']['billTo']['firstName']);
-        $this->assertSame('alice@example.com', $req['transactionRequest']['customer']['email']);
+        // The API demands a single root property (live-verified requirement).
+        $this->assertSame(['getHostedPaymentPageRequest'], array_keys($req));
+        $root = $req['getHostedPaymentPageRequest'];
 
-        $settings = $req['hostedPaymentSettings']['setting'];
+        $this->assertSame(self::LOGIN, $root['merchantAuthentication']['name']);
+        $this->assertSame('recorded-txn-key', $root['merchantAuthentication']['transactionKey']);
+        $this->assertSame('authCaptureTransaction', $root['transactionRequest']['transactionType']);
+        $this->assertSame('123.45', $root['transactionRequest']['amount'], 'cents -> 2-decimal dollars at the gateway boundary');
+        $this->assertSame('INV-9', $root['transactionRequest']['order']['invoiceNumber']);
+        $this->assertSame('Alice', $root['transactionRequest']['billTo']['firstName']);
+        $this->assertSame('alice@example.com', $root['transactionRequest']['customer']['email']);
+
+        $settings = $root['hostedPaymentSettings']['setting'];
         $return = null;
         foreach ($settings as $s) {
             if ($s['settingName'] === 'hostedPaymentReturnOptions') {
@@ -123,6 +126,18 @@ final class AuthorizeNetGatewayTest extends TestCase
         }
     }
 
+    public function testInitiateToleratesBomPrefixedResponses(): void
+    {
+        // Authorize.net's JSON responses carry a UTF-8 BOM (live-verified).
+        $fake = new FakeAuthorizeNetApi([]);
+        $fake->queueRaw("\xEF\xBB\xBF" . json_encode(self::TOKEN_RESPONSE));
+        $gateway = new AuthorizeNetGateway(self::LOGIN, 'recorded-txn-key', self::SIG_KEY, true, $fake->handler());
+
+        $result = $gateway->initiate($this->intent(), FlowType::Redirect);
+
+        $this->assertSame('RECORDED-FORM-TOKEN', $result->fields['token']);
+    }
+
     public function testInitiateUsesProductionEndpointsWhenConfigured(): void
     {
         [$gateway, $fake] = $this->gateway([self::TOKEN_RESPONSE], sandbox: false);
@@ -130,7 +145,7 @@ final class AuthorizeNetGatewayTest extends TestCase
         $result = $gateway->initiate($this->intent(), FlowType::Redirect);
 
         $this->assertSame('https://accept.authorize.net/payment/payment', $result->target);
-        $this->assertSame('https://api.authorize.net/xml/v1/schema/api.anetcli.service', $fake->calls[0]['endpoint']);
+        $this->assertSame('https://api.authorize.net/xml/v1/request.api', $fake->calls[0]['endpoint']);
     }
 
     public function testInitiateRejectsUnsupportedFlow(): void
@@ -152,9 +167,8 @@ final class AuthorizeNetGatewayTest extends TestCase
     public function testInitiateThrowsWhenApiReportsError(): void
     {
         [$gateway] = $this->gateway([
-            ['getHostedPaymentPageResponse' => [
-                'messages' => ['resultCode' => 'Error', 'message' => [['code' => 'E00010', 'text' => 'Invalid API Login ID.']]],
-            ]],
+            // Flat error shape, exactly as the live API returns it.
+            ['messages' => ['resultCode' => 'Error', 'message' => [['code' => 'E00010', 'text' => 'Invalid API Login ID.']]]],
         ]);
 
         try {
@@ -228,15 +242,13 @@ final class AuthorizeNetGatewayTest extends TestCase
     {
         [$gateway, $fake] = $this->gateway([
             [
-                'getTransactionDetailsResponse' => [
-                    'messages' => ['resultCode' => 'Ok'],
-                    'transaction' => [
-                        'id' => '8392017465',
-                        'amount' => '400.00',
-                        'resultCode' => 'Ok',
-                        'payment' => ['maskedPan' => 'XXXX-XXXX-XXXX-1111'],
-                        'transHashSHA2' => self::TX_400_HASH,
-                    ],
+                'messages' => ['resultCode' => 'Ok'],
+                'transaction' => [
+                    'id' => '8392017465',
+                    'amount' => '400.00',
+                    'resultCode' => 'Ok',
+                    'payment' => ['maskedPan' => 'XXXX-XXXX-XXXX-1111'],
+                    'transHashSHA2' => self::TX_400_HASH,
                 ],
             ],
         ]);
@@ -257,14 +269,12 @@ final class AuthorizeNetGatewayTest extends TestCase
     {
         [$gateway] = $this->gateway([
             [
-                'getTransactionDetailsResponse' => [
-                    'messages' => ['resultCode' => 'Ok'],
-                    'transaction' => [
-                        'id' => '8392017465',
-                        'amount' => '400.00',
-                        'resultCode' => 'declined',
-                        'transHashSHA2' => self::TX_400_HASH, // hash covers login^id^amount, not the outcome
-                    ],
+                'messages' => ['resultCode' => 'Ok'],
+                'transaction' => [
+                    'id' => '8392017465',
+                    'amount' => '400.00',
+                    'resultCode' => 'declined',
+                    'transHashSHA2' => self::TX_400_HASH, // hash covers login^id^amount, not the outcome
                 ],
             ],
         ]);
@@ -281,14 +291,12 @@ final class AuthorizeNetGatewayTest extends TestCase
         // Response claims 400.01 but carries the hash of 400.00: never trusted.
         [$gateway] = $this->gateway([
             [
-                'getTransactionDetailsResponse' => [
-                    'messages' => ['resultCode' => 'Ok'],
-                    'transaction' => [
-                        'id' => '8392017465',
-                        'amount' => '400.01',
-                        'resultCode' => 'Ok',
-                        'transHashSHA2' => self::TX_400_HASH,
-                    ],
+                'messages' => ['resultCode' => 'Ok'],
+                'transaction' => [
+                    'id' => '8392017465',
+                    'amount' => '400.01',
+                    'resultCode' => 'Ok',
+                    'transHashSHA2' => self::TX_400_HASH,
                 ],
             ],
         ]);
