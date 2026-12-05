@@ -91,6 +91,26 @@ final class SlotRepository
         return $slots;
     }
 
+    /**
+     * The nightly drift-healing sweep (docs/slot-waitlist-payments.md,
+     * section 2): rebalance EVERY occurrence, each in its own transaction (a
+     * crash mid-sweep leaves the rest for the next night). A no-op when state
+     * is correct - rebalance() only writes rows that changed.
+     *
+     * @return array<int, array<int, int>> occurrence id => slot assignment (holders only)
+     */
+    public function rebalanceAll(): array
+    {
+        $ids = array_map('intval', $this->db->query('SELECT id FROM occurrences ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
+
+        $result = [];
+        foreach ($ids as $id) {
+            $result[$id] = $this->rebalance($id);
+        }
+
+        return $result;
+    }
+
     /** Currently stored slot holders: registration id => slot number. */
     public function slots(int $occurrenceId): array
     {
