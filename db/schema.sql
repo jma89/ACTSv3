@@ -412,4 +412,6 @@ CREATE TABLE system_properties (
 -- Expected keys: org_name, contact_email, contact_phone, org_address,
 -- mail_host, mail_port, mail_username, mail_password,
 -- payment_gateway ('authorize_net'), gateway credentials (stored encrypted),
+-- payment_flow (optional preference: 'redirect' | 'server_post'; absent =
+-- the gateway's primary flow - see Acts\Payment\FlowNegotiator),
 -- season_close_date.

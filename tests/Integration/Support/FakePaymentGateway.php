@@ -28,6 +28,9 @@ final class FakePaymentGateway implements PaymentGateway
     public RefundResult $refundResult;
     public ?\RuntimeException $refundThrows = null;
 
+    /** What handleWebhook() returns (null = not applicable/unverified, per the contract). */
+    public ?PaymentResult $webhookResult = null;
+
     public function __construct()
     {
         $this->initiationResult = new InitiationResult(FlowType::Redirect, 'https://fake.gateway.test/pay', ['token' => 'FAKE-TOKEN']);
@@ -57,7 +60,8 @@ final class FakePaymentGateway implements PaymentGateway
 
     public function handleWebhook(ServerRequest $req): ?PaymentResult
     {
-        return null;
+        $this->calls[] = ['method' => 'webhook'];
+        return $this->webhookResult;
     }
 
     public function refund(string $gatewayTxId, string $amount): RefundResult

@@ -432,6 +432,8 @@ final class AuthorizeNetGateway implements PaymentGateway
         $masked       = (string) ($tx['payment']['creditCard']['cardNumber'] ?? '');
         $digits       = preg_replace('/\D/', '', $masked) ?? '';
 
+        $invoiceNumber = $tx['order']['invoiceNumber'] ?? null;
+
         return new PaymentResult(
             approved: $approved,
             gatewayTxId: $transId,
@@ -440,6 +442,7 @@ final class AuthorizeNetGateway implements PaymentGateway
             reason: $approved
                 ? (string) ($tx['responseReasonDescription'] ?? 'approved')
                 : 'transaction responseCode ' . (is_scalar($responseCode) ? (string) $responseCode : 'none'),
+            invoiceNumber: $invoiceNumber === null || $invoiceNumber === '' ? null : (string) $invoiceNumber,
         );
     }
 

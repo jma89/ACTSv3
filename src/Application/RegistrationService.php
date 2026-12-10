@@ -264,8 +264,9 @@ final class RegistrationService
      * The returned InitiationResult carries where to POST the form token;
      * the customer completes the payment on the processor's hosted page, and
      * the verified result comes back through settleGatewayPayment(). Flow
-     * negotiation via system_properties is a framework-layer concern;
-     * Redirect is the flow implemented for Authorize.net (roadmap).
+     * negotiation via system_properties lives in the Web layer
+     * (Acts\Web\PaymentFlowController + FlowNegotiator, docs section 3);
+     * this service is Redirect-only by design.
      *
      * @throws \RuntimeException when no gateway is configured, the
      *         registration has no invoice, or the invoice is already settled

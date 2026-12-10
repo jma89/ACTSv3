@@ -643,12 +643,33 @@ final class AuthorizeNetGatewayTest extends TestCase
         $this->assertSame(25_000, $result->amountCents);
         $this->assertSame('1111', $result->cardLast4);
         $this->assertSame('Approval', $result->reason, 'responseReasonDescription from the fetched details');
+        $this->assertSame(
+            'DIRECT-2EE0F2',
+            $result->invoiceNumber,
+            'order.invoiceNumber from the recorded details - the webhook layer maps it to a registration',
+        );
 
         // Docs: the payload is minimal - authoritative data comes from
         // getTransactionDetails for payload.id.
         $this->assertCount(1, $fake->calls);
         $gtd = $fake->calls[0]['request']['getTransactionDetailsRequest'];
         $this->assertSame('80064237303', $gtd['transId']);
+    }
+
+    public function testHandleWebhookMapsNullInvoiceNumberWhenDetailsCarryNoOrder(): void
+    {
+        // A details response without an order block carries no invoice
+        // reference; the webhook layer must be able to tell (it reports the
+        // notification as unmappable rather than guessing).
+        $noOrder = self::DETAILS_RECORDED;
+        unset($noOrder['transaction']['order']);
+        [$gateway] = $this->gateway([$noOrder]);
+
+        $result = $gateway->handleWebhook($this->webhookRequest(self::WEBHOOK_BODY, self::WEBHOOK_SIGNATURE));
+
+        $this->assertNotNull($result);
+        $this->assertTrue($result->approved);
+        $this->assertNull($result->invoiceNumber);
     }
 
     public function testHandleWebhookPayloadAmountIsNotTrusted(): void
