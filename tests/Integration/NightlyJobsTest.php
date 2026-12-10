@@ -103,9 +103,14 @@ final class NightlyJobsTest extends TestCase
         $this->assertSame(25_000, self::cents($row['balance']), 'balance untouched - expiry is a status flip + ledger move');
 
         $this->assertSame(
-            [['type' => 'voucher_liability', 'cents' => 25_000], ['type' => 'revenue', 'cents' => -25_000]],
+            [
+                ['type' => 'cash', 'cents' => 25_000],
+                ['type' => 'voucher_liability', 'cents' => -25_000],
+                ['type' => 'voucher_liability', 'cents' => 25_000],
+                ['type' => 'revenue', 'cents' => -25_000],
+            ],
             $this->voucherLedger($v),
-            'liability → revenue (docs section 7)',
+            'purchase pair, then liability → revenue (docs section 7)',
         );
 
         // Global invariant (docs section 7): liability net == -active balances.
@@ -130,7 +135,14 @@ final class NightlyJobsTest extends TestCase
 
         $this->assertSame('active', $this->voucherRow($future)['status']);
         $this->assertSame('active', $this->voucherRow($noExpiry)['status']);
-        $this->assertSame([], $this->voucherLedger($future));
+        $this->assertSame(
+            [
+                ['type' => 'cash', 'cents' => 10_000],
+                ['type' => 'voucher_liability', 'cents' => -10_000],
+            ],
+            $this->voucherLedger($future),
+            'only the purchase pair - the job posted nothing',
+        );
         $this->assertCount(2, $this->voucherLedger($noExpiry), 'only the purchase pair, nothing from the job');
     }
 
