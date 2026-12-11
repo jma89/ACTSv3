@@ -102,6 +102,10 @@ final class PaymentFlowTest extends TestCase
         $invoiceId = $invoices->openInvoiceIdFor($r);
         $this->assertNotNull($invoiceId, 'register() issues the invoice (docs section 4 item 11)');
 
+        // Isolation (host-caught at 1c7601e): system_properties is GLOBAL
+        // configuration and the class shares one provisioned database - every
+        // fixture starts clean so no test sees a previous test's keys.
+        self::$pdo->exec('DELETE FROM system_properties');
         $props = new SystemPropertyRepository(self::$pdo);
         $ctrl  = new PaymentFlowController($svc, $gw, $props, $invoices);
 
@@ -130,6 +134,7 @@ final class PaymentFlowTest extends TestCase
     public function test01_SystemPropertyRoundTrip(): void
     {
         $this->requireDb();
+        self::$pdo->exec('DELETE FROM system_properties'); // order-independence (see flow())
         $props = new SystemPropertyRepository(self::$pdo);
 
         $this->assertNull($props->get('payment_gateway'), 'absent key reads as null');
@@ -306,7 +311,13 @@ final class PaymentFlowTest extends TestCase
         $this->assertSame(WebhookStatus::Declined, $outcome->status);
         $this->assertSame(200, $outcome->httpStatus(), 'ACKed - a decline will not change on retry');
         $this->assertStringContainsString('responseCode 3', $outcome->reason);
-        $this->assertSame(0, (int) $this->rows('SELECT COUNT(*) AS c FROM payments WHERE gateway_name = ?', ['fake_gateway'])[0]['c']);
+        // Scoped to THIS registration's invoice (host-caught at 1c7601e: a
+        // gateway_name-scoped count also sees test04's settlement - the class
+        // shares one database).
+        $this->assertSame(
+            0,
+            (int) $this->rows('SELECT COUNT(*) AS c FROM payments WHERE invoice_id IN (SELECT id FROM invoices WHERE registration_id = ?)', [$r])[0]['c'],
+        );
         $this->assertCount(0, $this->ledgerFor($r));
     }
 
@@ -334,7 +345,11 @@ final class PaymentFlowTest extends TestCase
         $this->assertSame(WebhookStatus::Ignored, $outcome->status);
         $this->assertStringContainsString('not found', $outcome->reason);
 
-        $this->assertSame(0, (int) $this->rows('SELECT COUNT(*) AS c FROM payments WHERE gateway_name = ?', ['fake_gateway'])[0]['c']);
+        // Scoped to THIS registration's invoice (see test05's note).
+        $this->assertSame(
+            0,
+            (int) $this->rows('SELECT COUNT(*) AS c FROM payments WHERE invoice_id IN (SELECT id FROM invoices WHERE registration_id = ?)', [$r])[0]['c'],
+        );
         $this->assertCount(0, $this->ledgerFor($r));
     }
 

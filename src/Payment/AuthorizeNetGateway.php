@@ -298,10 +298,11 @@ final class AuthorizeNetGateway implements PaymentGateway
      * transaction id (failed refunds report transId "0" - recorded - and fall
      * back to the original id).
      *
-     * NOTE: the success-path shape is the recorded flat transactionResponse
-     * family (same as the recorded createTransaction success); the live
-     * refund SUCCESS capture awaits settlement - re-run
-     * Z:\tmp\anet-refund-retry-probe.php once the sandbox settles.
+     * NOTE: the success-path shape is RECORDED live 2026-12-10 - the settled
+     * original 80064237303 refunded as 80064289325 (responseCode "1", its
+     * own transId, refTransID echoing the original, flat transactionResponse;
+     * Z:\tmp\anet-refund-retry-result.txt) - and is pinned by the
+     * recorded-chain fixture test. The parsing needed no change.
      */
     public function refund(string $gatewayTxId, string $amount): RefundResult
     {

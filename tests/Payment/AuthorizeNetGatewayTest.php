@@ -88,6 +88,34 @@ final class AuthorizeNetGatewayTest extends TestCase
     ];
 
     /**
+     * refundTransaction success EXACTLY as recorded live 2026-12-10
+     * (Z:\tmp\anet-refund-retry-result.txt): the overnight-settled original
+     * 80064237303 refunded as 80064289325 - responseCode "1" (STRING), the
+     * refund's OWN transId, refTransID echoing the original, masked
+     * accountNumber. The gateway's flat transactionResponse parsing matched
+     * the recording exactly - no change was needed.
+     */
+    private const REFUND_RECORDED_SUCCESS = [
+        'transactionResponse' => [
+            'responseCode' => '1',
+            'authCode' => '37Y2ZS',
+            'avsResultCode' => 'E',
+            'cvvResultCode' => 'P',
+            'cavvResultCode' => '2',
+            'transId' => '80064289325',
+            'refTransID' => '80064237303',
+            'transHash' => '',
+            'testRequest' => '0',
+            'accountNumber' => 'XXXX1111',
+            'accountType' => 'Visa',
+            'messages' => [['code' => '1', 'description' => 'This transaction has been approved.']],
+            'transHashSha2' => '',
+            'SupplementalDataQualificationIndicator' => 0,
+        ],
+        'messages' => ['resultCode' => 'Ok', 'message' => [['code' => 'I00001', 'text' => 'Successful.']]],
+    ];
+
+    /**
      * refundTransaction business rejection EXACTLY as recorded live 2026-12-10
      * (Z:\tmp\anet-refund-retry-result.txt): refunding an UNSETTLED original
      * (capturedPendingSettlement) -> resultCode Error (E00027) WITH a
@@ -440,44 +468,22 @@ final class AuthorizeNetGatewayTest extends TestCase
 
     public function testRefundDerivesLast4AndBuildsRefundTransactionRequest(): void
     {
-        [$gateway, $fake] = $this->gateway([
-            // Step 1: getTransactionDetails for last4 derivation (recorded shape).
-            [
-                'messages' => ['resultCode' => 'Ok'],
-                'transaction' => [
-                    'transId' => '8392017465',
-                    'responseCode' => 1,
-                    'authAmount' => 400,
-                    'payment' => ['creditCard' => ['cardNumber' => 'XXXX1111', 'expirationDate' => 'XXXX', 'cardType' => 'Visa']],
-                ],
-            ],
-            // Step 2: refund success - flat transactionResponse family (same as
-            // the recorded createTransaction success shape). The live refund
-            // SUCCESS capture awaits settlement (unsettled original -> recorded
-            // error 54, see REFUND_RECORDED_REJECTION); re-run
-            // Z:\tmp\anet-refund-retry-probe.php once the sandbox settles.
-            [
-                'messages' => ['resultCode' => 'Ok'],
-                'transactionResponse' => [
-                    'responseCode' => '1',
-                    'transId' => '99887766',
-                    'refTransID' => '8392017465',
-                    'accountNumber' => 'XXXX1111',
-                    'accountType' => 'Visa',
-                ],
-            ],
-        ]);
+        // The FULLY RECORDED chain: step 1 = the recorded
+        // getTransactionDetails success (2026-12-10), step 2 = the recorded
+        // refundTransaction success (settled original 80064237303 -> refund
+        // 80064289325).
+        [$gateway, $fake] = $this->gateway([self::DETAILS_RECORDED, self::REFUND_RECORDED_SUCCESS]);
 
-        $result = $gateway->refund('8392017465', '400.00');
+        $result = $gateway->refund('80064237303', '250.00');
 
         $this->assertTrue($result->success);
-        $this->assertSame('99887766', $result->gatewayTxId, "the refund's own transaction id");
+        $this->assertSame('80064289325', $result->gatewayTxId, "the refund's own transaction id (recorded)");
 
         // Step 1 call: the details fetch (owner decision 2026-12-10: last4 is
         // derived INSIDE the gateway - the docs section 3 contract stays
         // refund(gatewayTxId, amount); callers never handle card metadata).
         $gtd = $fake->calls[0]['request']['getTransactionDetailsRequest'];
-        $this->assertSame('8392017465', $gtd['transId']);
+        $this->assertSame('80064237303', $gtd['transId']);
 
         // Step 2 call: schema-verified order (recorded 2026-12-10):
         // transactionType, amount, payment, refTransId - and payment.creditCard
@@ -490,10 +496,10 @@ final class AuthorizeNetGatewayTest extends TestCase
         $tr = $root['transactionRequest'];
         $this->assertSame('refundTransaction', $tr['transactionType']);
         $this->assertSame(['transactionType', 'amount', 'payment', 'refTransId'], array_keys($tr), 'XSD order-sensitivity (live-verified 2026-12-10)');
-        $this->assertSame('400.00', $tr['amount']);
+        $this->assertSame('250.00', $tr['amount']);
         $this->assertSame('1111', $tr['payment']['creditCard']['cardNumber'], 'last4 only - never a PAN');
         $this->assertSame('XXXX', $tr['payment']['creditCard']['expirationDate']);
-        $this->assertSame('8392017465', $tr['refTransId']);
+        $this->assertSame('80064237303', $tr['refTransId']);
     }
 
     public function testRefundApiErrorThrows(): void

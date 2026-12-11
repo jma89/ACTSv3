@@ -30,7 +30,10 @@ final class SystemPropertyRepository
         $st->execute([$key]);
         $value = $st->fetchColumn();
 
-        return $value === false ? null : (string) $value;
+        // fetchColumn() returns false when the ROW is absent and null when the
+        // COLUMN is NULL - both mean "no value" (host-caught bug at 1c7601e:
+        // (string) null used to yield '' instead of null).
+        return ($value === false || $value === null) ? null : (string) $value;
     }
 
     /** Insert-or-update (unique prop_key; the value is bound twice - portable upsert). */
